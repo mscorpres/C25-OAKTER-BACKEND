@@ -6,6 +6,7 @@ let { invtDB } = require("../../../config/db/connection");
 const auth = require("../../../middleware/auth");
 const permission = require("../../../middleware/permission");
 const Validator = require("validatorjs");
+const { newWeightedAverageRate } = require("../../../helper/utils/newAvgRate"); // Verify relative path for this file
 
 // GET ALL PART CONVERSION LOCATIONS
 router.post("/conversion_locations", [auth.isAuthorized], async (req, res) => {
@@ -163,23 +164,21 @@ router.post("/saveConversion", [auth.isAuthorized], async (req, res) => {
 router.get("/fetch/conversion", [auth.isAuthorized], async (req, res) => {
   const searchBy = req.query.wise;
   const searchValue = req.query.data;
-  // const type = req.query.type;
 
   const validation = new Validator(req.query, {
     wise: "required",
     data: "required",
-    // type: "required|in:sf,rm",
   });
 
   if (validation.fails()) {
-    res.json({
+    return res.json({
       success: false,
       message: "something you missing in form field to supply",
       data: validation.errors.all(),
       status: "error",
     });
-    return;
   }
+
   try {
     let stmt1;
     if (searchBy == "date") {
@@ -200,24 +199,15 @@ router.get("/fetch/conversion", [auth.isAuthorized], async (req, res) => {
         });
       }
 
+      // Added rm_location.components_id
       stmt1 = await invtDB.query(
-        "SELECT admin_login.user_name, location_main.loc_name, rm_location.in_transaction_id, rm_location.qty, components.c_part_no, components.c_new_part_no, components.c_name, units.units_name, rm_location.insert_date FROM rm_location LEFT JOIN components ON components.component_key = rm_location.components_id LEFT JOIN units On units.units_id = components.c_uom LEFT JOIN admin_login ON admin_login.CustID = rm_location.insert_by LEFT JOIN location_main ON location_main.location_key = rm_location.loc_in WHERE rm_location.company_branch = :branch AND rm_location.in_module = 'PART-CONV' AND rm_location.trans_type = 'INWARD' AND DATE_FORMAT(rm_location.insert_date,'%Y-%m-%d') BETWEEN :from AND :to ORDER BY rm_location.ID DESC",
+        "SELECT admin_login.user_name, location_main.loc_name, rm_location.in_transaction_id, rm_location.components_id, rm_location.qty, components.c_part_no, components.c_new_part_no, components.c_name, units.units_name, rm_location.insert_date FROM rm_location LEFT JOIN components ON components.component_key = rm_location.components_id LEFT JOIN units ON units.units_id = components.c_uom LEFT JOIN admin_login ON admin_login.CustID = rm_location.insert_by LEFT JOIN location_main ON location_main.location_key = rm_location.loc_in WHERE rm_location.company_branch = :branch AND rm_location.in_module = 'PART-CONV' AND rm_location.trans_type = 'INWARD' AND DATE_FORMAT(rm_location.insert_date,'%Y-%m-%d') BETWEEN :from AND :to ORDER BY rm_location.ID DESC",
         {
           replacements: { branch: req.branch, from: fromdate, to: todate },
           type: invtDB.QueryTypes.SELECT,
         },
       );
-    } 
-    // else if (searchBy == "rm") {
-    //   stmt1 = await invtDB.query(
-    //     "SELECT admin_login.user_name, location_main.loc_name, rm_location.in_transaction_id, rm_location.components_id, rm_location.qty, components.c_part_no, components.c_new_part_no, components.c_name, units.units_name, rm_location.insert_date FROM rm_location LEFT JOIN components ON components.component_key = rm_location.components_id LEFT JOIN units On units.units_id = components.c_uom LEFT JOIN admin_login ON admin_login.CustID = rm_location.insert_by LEFT JOIN location_main ON location_main.location_key = rm_location.loc_in WHERE rm_location.company_branch = :branch AND rm_location.in_module = 'PART-CONV' AND rm_location.trans_type = 'INWARD' AND rm_location.components_id = :component ORDER BY rm_location.ID DESC",
-    //     {
-    //       replacements: { branch: req.branch, component: searchValue },
-    //       type: invtDB.QueryTypes.SELECT,
-    //     },
-    //   );
-    // } 
-    else {
+    } else {
       return res.json({
         success: false,
         status: "error",
@@ -229,19 +219,37 @@ router.get("/fetch/conversion", [auth.isAuthorized], async (req, res) => {
       return res.json({
         success: false,
         status: "error",
-        message: "No Data Found" ,
+        message: "No Data Found",
       });
     }
 
     const transactionIds = stmt1.map((item) => item.in_transaction_id);
 
+    // Added rm_location.components_id
     const stmt2 = await invtDB.query(
-      "SELECT rm_location.qty, location_main.loc_name, components.c_part_no, components.c_new_part_no, components.c_name, units.units_name, rm_location.out_transaction_id FROM rm_location LEFT JOIN components ON components.component_key = rm_location.components_id LEFT JOIN units On units.units_id = components.c_uom LEFT JOIN location_main ON location_main.location_key = rm_location.loc_out WHERE rm_location.in_module = 'PART-CONV' AND rm_location.trans_type = 'CONSUMPTION' AND rm_location.out_transaction_id IN (:transactions) ORDER BY rm_location.ID DESC",
+      "SELECT rm_location.qty, rm_location.components_id, location_main.loc_name, components.c_part_no, components.c_new_part_no, components.c_name, units.units_name, rm_location.out_transaction_id FROM rm_location LEFT JOIN components ON components.component_key = rm_location.components_id LEFT JOIN units ON units.units_id = components.c_uom LEFT JOIN location_main ON location_main.location_key = rm_location.loc_out WHERE rm_location.in_module = 'PART-CONV' AND rm_location.trans_type = 'CONSUMPTION' AND rm_location.out_transaction_id IN (:transactions) ORDER BY rm_location.ID DESC",
       {
         replacements: { transactions: transactionIds },
         type: invtDB.QueryTypes.SELECT,
       },
     );
+
+    // Collect all unique component keys from both queries
+    const uniqueComponentKeys = [
+      ...new Set([
+        ...stmt1.map((item) => item.components_id),
+        ...stmt2.map((item) => item.components_id),
+      ].filter(Boolean)),
+    ];
+
+    // Fetch weighted average rates once per unique component in parallel
+    const rateEntries = await Promise.all(
+      uniqueComponentKeys.map(async (key) => {
+        const avgRate = await newWeightedAverageRate(key);
+        return [key, avgRate ?? "0"];
+      }),
+    );
+    const rateMap = Object.fromEntries(rateEntries);
 
     const result = stmt1.map((item, index) => {
       const relatedStmt2 = stmt2.filter(
@@ -254,18 +262,19 @@ router.get("/fetch/conversion", [auth.isAuthorized], async (req, res) => {
         final_label: item.c_name,
         final_part: item.c_part_no,
         final_new_part: item.c_new_part_no,
-        final_qty: item.qty,
+        final_qty: item.qty,        
         uom: item.units_name,
         txn_dt: moment(item.insert_date).format("DD-MM-YYYY HH:mm:ss"),
         txn_by: item.user_name,
         txn_id: item.in_transaction_id,
         drop_location: item.loc_name,
-        consumption: relatedStmt2.map((consumptionItem, index) => ({
-          serial_no: index + 1,
+        consumption: relatedStmt2.map((consumptionItem, cIndex) => ({
+          serial_no: cIndex + 1,
           uom: consumptionItem.units_name,
           consump_part_code: consumptionItem.c_part_no,
           consump_part_name: consumptionItem.c_name,
           consump_qty: consumptionItem.qty,
+          avg_rate: rateMap[item.components_id] ?? "0",
           pick_location: consumptionItem.loc_name,
         })),
       };
