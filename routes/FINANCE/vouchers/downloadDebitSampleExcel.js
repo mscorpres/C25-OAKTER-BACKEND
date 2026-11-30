@@ -155,7 +155,7 @@ router.get("/downloadSample", async (req, res) => {
     const buffer = XLSX.write(workbook, { type: "buffer", bookType: "xlsx" });
 
     return res.json({
-      code: 200,
+      success:true,
       status: "success",
       message: "file generated successfully...",
       data: { buffer: buffer, filename: fileName },
