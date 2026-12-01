@@ -15,7 +15,7 @@ const VBT_TYPE_MAP = {
     VBT06: "Purchase-Services",
     VBT03: "Purchase-Import(Goods)",
     VBT07: "RCM-Invoice",
-    VBT08: "Sales-Return",
+    VBT08: "Purchase- Sales Return",
     VBT09: "PurchaseC25",
   },
   Alwar: {
@@ -26,7 +26,7 @@ const VBT_TYPE_MAP = {
     VBT06: "Purchase-Services",
     VBT03: "Purchase-Import(Goods)",
     VBT07: "RCM-Invoice",
-    VBT08: "Sales-Return",
+    VBT08: "Purchase- Sales Return",
     VBT09: "FG-Purchase",
   },
 };
