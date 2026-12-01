@@ -155,6 +155,7 @@ module.exports = function (app) {
     require("./INVENTORY/production/sf_physical/sf_physical")
   );
   //########
+  app.use("/tally/debitNote", require("./FINANCE/vouchers/downloadDebitSampleExcel"));
 
   //ewaybiil
   app.use("/ewaybill", require("./INVENTORY/ewaybill/ewaybill"));
