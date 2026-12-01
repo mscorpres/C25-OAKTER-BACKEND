@@ -1167,406 +1167,11 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
     });
   }
 });
-
-router.post(
-  "/create-bulk-debit-note",
-  [auth.isAuthorized],
-  async (req, res) => {
-    let validation = new Validator(req.body, {
-      debitNotes: "required|array|min:1",
-      "debitNotes.*.vendorCode": "required",
-      "debitNotes.*.gstin": "required",
-      "debitNotes.*.date": "required",
-      "debitNotes.*.items": "required|array|min:1",
-      "debitNotes.*.items.*.partCode": "required",
-      "debitNotes.*.items.*.quantity": "required|numeric",
-      "debitNotes.*.items.*.rate": "required|numeric",
-      "debitNotes.*.items.*.value": "required|numeric",
-      "debitNotes.*.items.*.glDetails.key": "required",
-      "debitNotes.*.dnStatus": "required",
-    });
-
-    if (validation.fails()) {
-      return res.json({
-        code: 500,
-        status: "error",
-        message: validation.errors.all(),
-      });
-    }
-
-    const FIXED_LEDGERS = {
-      cgst: "TP833329493527",
-      sgst: "TP169441804733",
-      igst: "TP145525070328",
-      roundOff: "TP558350023869",
-    };
-
-    const insert_by = req.logedINUser;
-    const insert_date = moment(new Date())
-      .tz("Asia/Kolkata")
-      .format("YYYY-MM-DD HH:mm:ss");
-
-    const transaction = await tallyDB.transaction();
-
-    try {
-      const debitNotesInput = req.body.debitNotes;
-      const createdNotes = [];
-
-      // Helper: Get next debit voucher number
-      const getNextDebitNo = async () => {
-        const stmt_number = await tallyDB.query(
-          "SELECT * FROM `tally_numbering` WHERE `for_number` = 'DEBIT' FOR UPDATE",
-          { type: tallyDB.QueryTypes.SELECT, transaction }
-        );
-
-        let debit_no;
-
-        if (stmt_number.length > 0) {
-          let suffix = parseInt(stmt_number[0].suffix) + 1;
-          suffix = suffix
-            .toString()
-            .padStart(parseInt(stmt_number[0].number_length_limit), "0");
-          debit_no = `${stmt_number[0].prefix}/${stmt_number[0].session}/${suffix}`;
-
-          await tallyDB.query(
-            "UPDATE `tally_numbering` SET `suffix` = `suffix`+1 WHERE `for_number` = 'DEBIT'",
-            { type: tallyDB.QueryTypes.UPDATE, transaction }
-          );
-        } else {
-          const currYear = parseInt(
-            new Date().getFullYear().toString().substr(2, 2)
-          );
-          const session = `${currYear}-${currYear + 1}`;
-          debit_no = `DN/${session}/0001`;
-
-          await tallyDB.query(
-            "INSERT INTO `tally_numbering` (`for_number`, `prefix`, `session`, `suffix`, `number_length_limit`) VALUES ('DEBIT', 'DN', :session, '0001', 4)",
-            {
-              replacements: { session },
-              type: tallyDB.QueryTypes.INSERT,
-              transaction,
-            }
-          );
-        }
-
-        return debit_no;
-      };
-
-      // Helper: Insert line item into tally_ledger_data
-      const insertLedgerLine = async ({
-        txnType,
-        ladger_key,
-        debit = 0,
-        credit = 0,
-        module_used = "--",
-        debit_key,
-        effective_date,
-        comment = "--",
-        dnStatus = "ACTIVE",
-      }) => {
-        await tallyDB.query(
-          `INSERT INTO \`tally_ledger_data\` (
-            txn_type, ladger_key, debit, credit, module_used, debit_key, insert_date, 
-            which_module, ledger_data_status, ref_date, insert_by, comment, DN_Status
-          ) VALUES (
-            :txnType, :ladger_key, :debit, :credit, :module_used, :debit_key, :insert_date, 
-            :which_module, :ledger_data_status, :effective_date, :insert_by, :comment, :dnStatus
-          )`,
-          {
-            replacements: {
-              txnType,
-              ladger_key,
-              debit,
-              credit,
-              module_used,
-              debit_key,
-              insert_date,
-              which_module: "DE",
-              ledger_data_status: "--",
-              effective_date,
-              insert_by,
-              comment,
-              dnStatus,
-            },
-            type: tallyDB.QueryTypes.INSERT,
-            transaction,
-          }
-        );
-      };
-
-      // Loop through each Debit Note in the array
-      for (let n = 0; n < debitNotesInput.length; n++) {
-        const note = debitNotesInput[n];
-
-        // ── Normalize dnStatus to DB ENUM ('ACTIVE' | 'CANCELLED') ──
-        const rawStatus = String(note.dnStatus || note.DN_Status || "")
-          .trim()
-          .toUpperCase();
-        const dnStatus =
-          rawStatus === "CANCEL" ||
-          rawStatus === "CANCELLED" ||
-          rawStatus === "CANCELED"
-            ? "CANCELLED"
-            : "ACTIVE";
-
-        if (!note.items || note.items.length === 0) {
-          await transaction.rollback();
-          return res.json({
-            code: 500,
-            status: "error",
-            message: `Debit note at index [${n}] (voucher "${note.voucherNo || "-"}") has no items.`,
-          });
-        }
-
-        const noteGstin = note.gstin || "--";
-        const taxes = note.taxes || {};
-        const igst = Number(taxes.igstInputReversal || 0);
-        const sgst = Number(taxes.sgstInputReversal || 0);
-        const cgst = Number(taxes.cgstInputReversal || 0);
-
-        // ── Single signed Round_off value ──
-        // Negative => debit, Positive => credit
-        const roundOffValue = Number(note.roundOff || 0);
-        const roundOffDebit = roundOffValue < 0 ? Math.abs(roundOffValue) : 0;
-        const roundOffCredit = roundOffValue > 0 ? roundOffValue : 0;
-
-        const taxableValue = Number(note.taxableValue || 0);
-        const totalTdsAmount = Number(note.totalTdsAmount || 0);
-        const totalValue = Number(note.totalValue || 0);
-
-        // Debit / Credit Balance check
-        const calculated_debit = totalValue + roundOffDebit + totalTdsAmount;
-        const calculated_credit =
-          taxableValue + igst + cgst + sgst + roundOffCredit;
-
-        if (
-          Math.abs(
-            Number(calculated_debit.toFixed(2)) -
-              Number(calculated_credit.toFixed(2))
-          ) > 1
-        ) {
-          await transaction.rollback();
-          return res.json({
-            code: 500,
-            status: "error",
-            message: `Debit(${calculated_debit.toFixed(2)}) And Credit Value(${calculated_credit.toFixed(2)}) Not Matched for voucher "${note.voucherNo || "-"}" (index [${n}])!!!`,
-          });
-        }
-
-        const invoiceMoment = moment(note.date, "DD-MM-YYYY", true);
-
-        if (!invoiceMoment.isValid()) {
-          await transaction.rollback();
-          return res.json({
-            code: 400,
-            status: "error",
-            message: `Invalid date "${note.date}" for voucher "${note.voucherNo || "-"}" (index [${n}]). Expected format: DD-MM-YYYY`,
-          });
-        }
-
-        const effective_date = invoiceMoment.format("YYYY-MM-DD");
-
-        const debit_no = await getNextDebitNo();
-        const vbt_debit_key = debit_no;
-        let txnType = "--";
-
-        // ── 1. Insert Item Entries ──
-        for (let i = 0; i < note.items.length; i++) {
-          const item = note.items[i];
-
-          const componentData = await invtDB.query(
-            `SELECT c_type FROM components WHERE component_key = :componentKey OR c_part_no = :partCode LIMIT 1`,
-            {
-              replacements: {
-                componentKey: item.componentKey || item.partCode,
-                partCode: item.partCode,
-              },
-              type: invtDB.QueryTypes.SELECT,
-            }
-          );
-
-          if (componentData.length === 0) {
-            await transaction.rollback();
-            return res.json({
-              code: 500,
-              status: "error",
-              message: `Component ${item.partCode} not found in components master`,
-            });
-          }
-
-          txnType =
-            componentData[0].c_type === "R"
-              ? "RAW"
-              : componentData[0].c_type === "S"
-                ? "SER"
-                : "--";
-
-          const itemTds = (item.tdsDetails && item.tdsDetails[0]) || null;
-          const itemTdsAmount = Number(
-            item.tdsAmount || (itemTds ? itemTds.tdsAmount : 0) || 0
-          );
-
-          if (Number(item.value || 0) > 0) {
-            if (
-              !item.glDetails ||
-              !item.glDetails.key ||
-              item.glDetails.key === "--"
-            ) {
-              await transaction.rollback();
-              return res.json({
-                code: 500,
-                success: false,
-                status: "error",
-                message: `Something wrong!!! (GL OPTION) — part "${item.partCode}" in voucher "${note.voucherNo || "-"}"`,
-              });
-            }
-
-            await insertLedgerLine({
-              txnType,
-              ladger_key: item.glDetails.key,
-              debit: 0,
-              credit: item.value || 0,
-              module_used: vbt_debit_key,
-              debit_key: "--",
-              effective_date,
-              comment: item.narration || note.narration || "--",
-              dnStatus,
-            });
-          }
-
-          // TDS Entry
-          if (itemTdsAmount > 0) {
-            if (
-              !itemTds ||
-              !itemTds.masterDetails ||
-              !itemTds.masterDetails.gl_key
-            ) {
-              await transaction.rollback();
-              return res.json({
-                code: 500,
-                status: "error",
-                message: {
-                  msg: `Something wrong!!! (TDS OPTION) — part "${item.partCode}" in voucher "${note.voucherNo || "-"}"`,
-                },
-              });
-            }
-
-            await insertLedgerLine({
-              txnType,
-              ladger_key: itemTds.masterDetails.gl_key,
-              debit: itemTdsAmount,
-              credit: 0,
-              module_used: vbt_debit_key,
-              debit_key: "--",
-              effective_date,
-              dnStatus,
-            });
-          }
-        }
-
-        // ── 2. Tax / Round-Off Entries ──
-        if (cgst > 0) {
-          await insertLedgerLine({
-            txnType,
-            ladger_key: FIXED_LEDGERS.cgst,
-            debit: 0,
-            credit: cgst,
-            module_used: vbt_debit_key,
-            debit_key: "--",
-            effective_date,
-            dnStatus,
-          });
-        }
-
-        if (sgst > 0) {
-          await insertLedgerLine({
-            txnType,
-            ladger_key: FIXED_LEDGERS.sgst,
-            debit: 0,
-            credit: sgst,
-            module_used: vbt_debit_key,
-            debit_key: "--",
-            effective_date,
-            dnStatus,
-          });
-        }
-
-        if (igst > 0) {
-          await insertLedgerLine({
-            txnType,
-            ladger_key: FIXED_LEDGERS.igst,
-            debit: 0,
-            credit: igst,
-            module_used: vbt_debit_key,
-            debit_key: "--",
-            effective_date,
-            dnStatus,
-          });
-        }
-
-        // ── Round-Off (single signed value) ──
-        // roundOff > 0 -> credit, roundOff < 0 -> debit
-        if (roundOffValue !== 0) {
-          await insertLedgerLine({
-            txnType,
-            ladger_key: FIXED_LEDGERS.roundOff,
-            debit: roundOffDebit,
-            credit: roundOffCredit,
-            module_used: vbt_debit_key,
-            debit_key: "--",
-            effective_date,
-            dnStatus,
-          });
-        }
-
-        // ── 3. Vendor Entry ──
-        await insertLedgerLine({
-          txnType,
-          ladger_key: note.vendorCode,
-          debit: totalValue,
-          credit: 0,
-          module_used: vbt_debit_key,
-          debit_key: "--",
-          effective_date,
-          dnStatus,
-        });
-
-        createdNotes.push({
-          debitNo: debit_no,
-          originalVoucherNo: note.voucherNo || null,
-          vendorCode: note.vendorCode,
-          totalValue,
-          totalTdsAmount,
-        });
-      }
-
-      await transaction.commit();
-
-      return res.json({
-        code: 200,
-        success: true,
-        status: "success",
-        message: "Insertion Successful",
-        data: { debitNotes: createdNotes },
-      });
-    } catch (error) {
-      console.log(error);
-      await transaction.rollback();
-      return res.json({
-        code: 500,
-        status: "error",
-        message:
-          "Internal Error<br/>If this condition persists, contact your system administrator",
-        err: error.stack,
-      });
-    }
-  }
-);
- 
  
 router.post("/create-bulk-debit-note", [auth.isAuthorized], async (req, res) => {
   let validation = new Validator(req.body, {
     debitNotes: "required|array|min:1",
+    "debitNotes.*.voucherNo": "required",
     "debitNotes.*.vendorCode": "required",
     "debitNotes.*.gstin": "required",
     "debitNotes.*.date": "required",
@@ -1578,7 +1183,7 @@ router.post("/create-bulk-debit-note", [auth.isAuthorized], async (req, res) => 
     "debitNotes.*.items.*.glDetails.key": "required",
     "debitNotes.*.dnStatus": "required",
   });
- 
+
   if (validation.fails()) {
     return res.json({
       code: 500,
@@ -1586,57 +1191,79 @@ router.post("/create-bulk-debit-note", [auth.isAuthorized], async (req, res) => 
       message: validation.errors.all(),
     });
   }
- 
+
   const FIXED_LEDGERS = {
     cgst: "TP833329493527",
     sgst: "TP169441804733",
     igst: "TP145525070328",
     roundOff: "TP558350023869",
   };
- 
+
   const insert_by = req.logedINUser;
-  // const insert_by = "CRN8527467";
-  const insert_date = moment(new Date()).tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
- 
+  const insert_date = moment(new Date())
+    .tz("Asia/Kolkata")
+    .format("YYYY-MM-DD HH:mm:ss");
+
   const transaction = await tallyDB.transaction();
- 
+
   try {
     const debitNotesInput = req.body.debitNotes;
     const createdNotes = [];
- 
-    // Helper: Get next debit voucher number
-    const getNextDebitNo = async () => {
-      const stmt_number = await tallyDB.query(
-        "SELECT * FROM `tally_numbering` WHERE `for_number` = 'DEBIT' FOR UPDATE",
-        { type: tallyDB.QueryTypes.SELECT, transaction }
-      );
- 
-      let debit_no;
- 
-      if (stmt_number.length > 0) {
-        let suffix = parseInt(stmt_number[0].suffix) + 1;
-        suffix = suffix.toString().padStart(parseInt(stmt_number[0].number_length_limit), "0");
-        debit_no = `${stmt_number[0].prefix}/${stmt_number[0].session}/${suffix}`;
- 
-        await tallyDB.query(
-          "UPDATE `tally_numbering` SET `suffix` = `suffix`+1 WHERE `for_number` = 'DEBIT'",
-          { type: tallyDB.QueryTypes.UPDATE, transaction }
-        );
-      } else {
-        const currYear = parseInt(new Date().getFullYear().toString().substr(2, 2));
-        const session = `${currYear}-${currYear + 1}`;
-        debit_no = `DN/${session}/0001`;
- 
-        await tallyDB.query(
-          "INSERT INTO `tally_numbering` (`for_number`, `prefix`, `session`, `suffix`, `number_length_limit`) VALUES ('DEBIT', 'DN', :session, '0001', 4)",
-          { replacements: { session }, type: tallyDB.QueryTypes.INSERT, transaction }
-        );
+
+    // ── 1. Validate voucherNo uniqueness in payload & database ──
+    const seenVouchers = new Set();
+    const duplicateInPayload = [];
+    const normalizedVoucherNos = [];
+
+    for (let n = 0; n < debitNotesInput.length; n++) {
+      const vNo = String(debitNotesInput[n].voucherNo || "").trim();
+      if (!vNo) {
+        await transaction.rollback();
+        return res.json({
+          code: 400,
+          status: "error",
+          message: `Voucher No. is missing at index [${n}].`,
+        });
       }
- 
-      return debit_no;
-    };
- 
-    // Helper: Insert line item into tally_ledger_data (gstin added)
+
+      const upperVNo = vNo.toUpperCase();
+      if (seenVouchers.has(upperVNo)) {
+        duplicateInPayload.push(vNo);
+      } else {
+        seenVouchers.add(upperVNo);
+        normalizedVoucherNos.push(vNo);
+      }
+    }
+
+    if (duplicateInPayload.length > 0) {
+      await transaction.rollback();
+      return res.json({
+        code: 400,
+        status: "error",
+        message: `Duplicate voucherNo found in request: ${[...new Set(duplicateInPayload)].join(", ")}`,
+      });
+    }
+
+    const existingVouchers = await tallyDB.query(
+      "SELECT DISTINCT `module_used` FROM `tally_ledger_data` WHERE `module_used` IN (:voucherNos) AND `which_module` = 'DE' FOR UPDATE",
+      {
+        replacements: { voucherNos: normalizedVoucherNos },
+        type: tallyDB.QueryTypes.SELECT,
+        transaction,
+      }
+    );
+
+    if (existingVouchers.length > 0) {
+      await transaction.rollback();
+      const existingList = existingVouchers.map((r) => r.module_used).join(", ");
+      return res.json({
+        code: 400,
+        status: "error",
+        message: `Debit Note(s) already exist in database: ${existingList}`,
+      });
+    }
+
+    // Helper: Insert line item into tally_ledger_data
     const insertLedgerLine = async ({
       txnType,
       ladger_key,
@@ -1650,11 +1277,11 @@ router.post("/create-bulk-debit-note", [auth.isAuthorized], async (req, res) => 
     }) => {
       await tallyDB.query(
         `INSERT INTO \`tally_ledger_data\` (
-          txn_type,ladger_key, debit, credit, module_used, debit_key, insert_date, 
-          which_module, ledger_data_status, ref_date, insert_by,comment,DN_Status
+          txn_type, ladger_key, debit, credit, module_used, debit_key, insert_date, 
+          which_module, ledger_data_status, ref_date, insert_by, comment, DN_Status
         ) VALUES (
-          :txnType,:ladger_key, :debit, :credit, :module_used, :debit_key, :insert_date, 
-          :which_module, :ledger_data_status, :effective_date, :insert_by,:comment,:dnStatus
+          :txnType, :ladger_key, :debit, :credit, :module_used, :debit_key, :insert_date, 
+          :which_module, :ledger_data_status, :effective_date, :insert_by, :comment, :dnStatus
         )`,
         {
           replacements: {
@@ -1670,266 +1297,297 @@ router.post("/create-bulk-debit-note", [auth.isAuthorized], async (req, res) => 
             effective_date,
             insert_by,
             comment,
-            dnStatus
+            dnStatus,
           },
           type: tallyDB.QueryTypes.INSERT,
           transaction,
         }
       );
     };
- 
+
     // Loop through each Debit Note in the array
     for (let n = 0; n < debitNotesInput.length; n++) {
       const note = debitNotesInput[n];
 
+      // ── Use voucherNo directly from payload (e.g., "DN/26-27/0325") ──
+      const debit_no = String(note.voucherNo).trim();
+      const vbt_debit_key = debit_no;
+
       // ── Normalize dnStatus to DB ENUM ('ACTIVE' | 'CANCELLED') ──
-      const rawStatus = String(note.dnStatus || note.DN_Status || "").trim().toUpperCase();
-      const dnStatus = (rawStatus === "CANCEL" || rawStatus === "CANCELLED" || rawStatus === "CANCELED")
-        ? "CANCELLED"
-        : "ACTIVE";
- 
+      const rawStatus = String(note.dnStatus || note.DN_Status || "")
+        .trim()
+        .toUpperCase();
+      const dnStatus =
+        rawStatus === "CANCEL" ||
+        rawStatus === "CANCELLED" ||
+        rawStatus === "CANCELED"
+          ? "CANCELLED"
+          : "ACTIVE";
+
       if (!note.items || note.items.length === 0) {
         await transaction.rollback();
         return res.json({
           code: 500,
           status: "error",
-          message: `Debit note at index [${n}] (voucher "${note.voucherNo || "-"}") has no items.`,
+          message: `Debit note at index [${n}] (voucher "${debit_no}") has no items.`,
         });
       }
- 
-      const noteGstin = note.gstin || "--";
+
       const taxes = note.taxes || {};
       const igst = Number(taxes.igstInputReversal || 0);
       const sgst = Number(taxes.sgstInputReversal || 0);
       const cgst = Number(taxes.cgstInputReversal || 0);
- 
+
       // ── Single signed Round_off value ──
       // Negative => debit, Positive => credit
       const roundOffValue = Number(note.roundOff || 0);
       const roundOffDebit = roundOffValue < 0 ? Math.abs(roundOffValue) : 0;
       const roundOffCredit = roundOffValue > 0 ? roundOffValue : 0;
- 
+
       const taxableValue = Number(note.taxableValue || 0);
       const totalTdsAmount = Number(note.totalTdsAmount || 0);
       const totalValue = Number(note.totalValue || 0);
- 
+
       // Debit / Credit Balance check
       const calculated_debit = totalValue + roundOffDebit + totalTdsAmount;
-      // Credits: Item Values + Tax Reversals + Round-Off Credit
-      const calculated_credit = taxableValue + igst + cgst + sgst + roundOffCredit;
- 
- 
-      if (Math.abs(Number(calculated_debit.toFixed(2)) - Number(calculated_credit.toFixed(2))) > 1) {
+      const calculated_credit =
+        taxableValue + igst + cgst + sgst + roundOffCredit;
+
+      if (
+        Math.abs(
+          Number(calculated_debit.toFixed(2)) -
+            Number(calculated_credit.toFixed(2))
+        ) > 1
+      ) {
         await transaction.rollback();
         return res.json({
           code: 500,
           status: "error",
-          message: `Debit(${calculated_debit.toFixed(2)}) And Credit Value(${calculated_credit.toFixed(2)}) Not Matched for voucher "${note.voucherNo || "-"}" (index [${n}])!!!`,
+          message: `Debit(${calculated_debit.toFixed(2)}) And Credit Value(${calculated_credit.toFixed(2)}) Not Matched for voucher "${debit_no}" (index [${n}])!!!`,
         });
       }
- 
+
       const invoiceMoment = moment(note.date, "DD-MM-YYYY", true);
- 
+
       if (!invoiceMoment.isValid()) {
         await transaction.rollback();
- 
         return res.json({
           code: 400,
           status: "error",
-          message: `Invalid date "${note.date}" for voucher "${note.voucherNo || "-"}" (index [${n}]). Expected format: DD-MM-YYYY`,
+          message: `Invalid date "${note.date}" for voucher "${debit_no}" (index [${n}]). Expected format: DD-MM-YYYY`,
         });
       }
- 
+
       const effective_date = invoiceMoment.format("YYYY-MM-DD");
- 
-      const debit_no = await getNextDebitNo();
-      const vbt_debit_key = debit_no;
       let txnType = "--";
- 
+
       // ── 1. Insert Item Entries ──
       for (let i = 0; i < note.items.length; i++) {
         const item = note.items[i];
- 
+
         const componentData = await invtDB.query(
-          `SELECT c_type FROM components WHERE component_key = :partCode LIMIT 1`,
+          `SELECT c_type FROM components WHERE component_key = :componentKey OR c_part_no = :partCode LIMIT 1`,
           {
             replacements: {
+              componentKey: item.componentKey || item.partCode,
               partCode: item.partCode,
             },
             type: invtDB.QueryTypes.SELECT,
           }
         );
- 
+
         if (componentData.length === 0) {
           await transaction.rollback();
- 
           return res.json({
             code: 500,
             status: "error",
             message: `Component ${item.partCode} not found in components master`,
           });
         }
- 
+
         txnType =
           componentData[0].c_type === "R"
             ? "RAW"
             : componentData[0].c_type === "S"
               ? "SER"
               : "--";
+
         const itemTds = (item.tdsDetails && item.tdsDetails[0]) || null;
-        const itemTdsAmount = Number(item.tdsAmount || (itemTds ? itemTds.tdsAmount : 0) || 0);
-        // const vbt_key = item.componentKey || `${debit_no}-${i + 1}`;
- 
+        const itemTdsAmount = Number(
+          item.tdsAmount || (itemTds ? itemTds.tdsAmount : 0) || 0
+        );
+
         if (Number(item.value || 0) > 0) {
-          if (!item.glDetails || !item.glDetails.key || item.glDetails.key === "--") {
+          if (
+            !item.glDetails ||
+            !item.glDetails.key ||
+            item.glDetails.key === "--"
+          ) {
             await transaction.rollback();
             return res.json({
               code: 500,
               success: false,
               status: "error",
-              message:`Something wrong!!! (GL OPTION) — part "${item.partCode}" in voucher "${note.voucherNo || "-"}"`
+              message: `Something wrong!!! (GL OPTION) — part "${item.partCode}" in voucher "${debit_no}"`,
             });
           }
- 
+
           await insertLedgerLine({
-            txnType: txnType,
+            txnType,
             ladger_key: item.glDetails.key,
             debit: 0,
             credit: item.value || 0,
             module_used: vbt_debit_key,
             debit_key: "--",
             effective_date,
-            insert_date,
-            which_module: "DE",
-            insert_by,
             comment: item.narration || note.narration || "--",
-            dnStatus
+            dnStatus,
           });
         }
- 
+
         // TDS Entry
         if (itemTdsAmount > 0) {
-          if (!itemTds || !itemTds.masterDetails || !itemTds.masterDetails.gl_key) {
+          if (
+            !itemTds ||
+            !itemTds.masterDetails ||
+            !itemTds.masterDetails.gl_key
+          ) {
             await transaction.rollback();
             return res.json({
               code: 500,
               status: "error",
-              message: { msg: `Something wrong!!! (TDS OPTION) — part "${item.partCode}" in voucher "${note.voucherNo || "-"}"` },
+              message: {
+                msg: `Something wrong!!! (TDS OPTION) — part "${item.partCode}" in voucher "${debit_no}"`,
+              },
             });
           }
- 
-          console.log(itemTds.masterDetails.gl_key, "========= details =====");
+
           await insertLedgerLine({
-            txnType: txnType,
+            txnType,
             ladger_key: itemTds.masterDetails.gl_key,
             debit: itemTdsAmount,
             credit: 0,
             module_used: vbt_debit_key,
             debit_key: "--",
             effective_date,
-            insert_date,
-            which_module: "DE",
-            insert_by,
-            dnStatus
+            dnStatus,
           });
         }
       }
- 
+
       // ── 2. Tax / Round-Off Entries ──
       if (cgst > 0) {
         await insertLedgerLine({
-          txnType: txnType,
+          txnType,
           ladger_key: FIXED_LEDGERS.cgst,
           debit: 0,
           credit: cgst,
           module_used: vbt_debit_key,
           debit_key: "--",
           effective_date,
-          insert_date,
-          which_module: "DE",
-          insert_by,
-          dnStatus
+          dnStatus,
         });
       }
- 
+
       if (sgst > 0) {
         await insertLedgerLine({
-          txnType: txnType,
+          txnType,
           ladger_key: FIXED_LEDGERS.sgst,
           debit: 0,
           credit: sgst,
           module_used: vbt_debit_key,
           debit_key: "--",
           effective_date,
-          insert_date,
-          which_module: "DE",
-          insert_by,
-          dnStatus
+          dnStatus,
         });
       }
- 
+
       if (igst > 0) {
         await insertLedgerLine({
-          txnType: txnType,
+          txnType,
           ladger_key: FIXED_LEDGERS.igst,
           debit: 0,
           credit: igst,
           module_used: vbt_debit_key,
           debit_key: "--",
           effective_date,
-          insert_date,
-          which_module: "DE",
-          insert_by,
-          dnStatus
+          dnStatus,
         });
       }
- 
+
       // ── Round-Off (single signed value) ──
       // roundOff > 0 -> credit, roundOff < 0 -> debit
       if (roundOffValue !== 0) {
         await insertLedgerLine({
-          txnType: txnType,
+          txnType,
           ladger_key: FIXED_LEDGERS.roundOff,
           debit: roundOffDebit,
           credit: roundOffCredit,
           module_used: vbt_debit_key,
           debit_key: "--",
           effective_date,
-          which_module: "DE",
-          insert_by,
-          dnStatus
+          dnStatus,
         });
       }
- 
+
       // ── 3. Vendor Entry ──
       await insertLedgerLine({
-        txnType: txnType,
+        txnType,
         ladger_key: note.vendorCode,
         debit: totalValue,
         credit: 0,
         module_used: vbt_debit_key,
         debit_key: "--",
         effective_date,
-        insert_date,
-        which_module: "DE",
-        insert_by,
-        dnStatus
+        dnStatus,
       });
- 
+
       createdNotes.push({
         debitNo: debit_no,
-        originalVoucherNo: note.voucherNo || null,
+        originalVoucherNo: debit_no,
         vendorCode: note.vendorCode,
         totalValue,
         totalTdsAmount,
       });
     }
- 
+
+    // ── Optional: Keep tally_numbering synced so future manual DNs don't collide ──
+    const stmt_number = await tallyDB.query(
+      "SELECT * FROM `tally_numbering` WHERE `for_number` = 'DEBIT' FOR UPDATE",
+      { type: tallyDB.QueryTypes.SELECT, transaction }
+    );
+
+    if (stmt_number.length > 0) {
+      const { prefix, session, suffix } = stmt_number[0];
+      let maxSuffix = parseInt(suffix, 10) || 0;
+      const expectedPrefix = `${prefix}/${session}/`;
+
+      for (const vNo of normalizedVoucherNos) {
+        if (vNo.startsWith(expectedPrefix)) {
+          const parsedNum = parseInt(vNo.slice(expectedPrefix.length), 10);
+          if (!isNaN(parsedNum) && parsedNum > maxSuffix) {
+            maxSuffix = parsedNum;
+          }
+        }
+      }
+
+      if (maxSuffix > (parseInt(suffix, 10) || 0)) {
+        await tallyDB.query(
+          "UPDATE `tally_numbering` SET `suffix` = :maxSuffix WHERE `for_number` = 'DEBIT'",
+          {
+            replacements: { maxSuffix },
+            type: tallyDB.QueryTypes.UPDATE,
+            transaction,
+          }
+        );
+      }
+    }
+
     await transaction.commit();
- 
+
     return res.json({
       code: 200,
-      success:true,
+      success: true,
       status: "success",
       message: "Insertion Successful",
       data: { debitNotes: createdNotes },
@@ -1940,13 +1598,12 @@ router.post("/create-bulk-debit-note", [auth.isAuthorized], async (req, res) => 
     return res.json({
       code: 500,
       status: "error",
-      message:"Internal Error<br/>If this condition persists, contact your system administrator",
+      message:
+        "Internal Error<br/>If this condition persists, contact your system administrator",
       err: error.stack,
     });
   }
 });
-
-
 
 router.post("/cancel-debit-note", [auth.isAuthorized], async (req, res) => {
   const { debitNo, cancelReason } = req.body;
