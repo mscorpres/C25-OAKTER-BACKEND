@@ -68,6 +68,10 @@ router.post("/saveConversion", [auth.isAuthorized], async (req, res) => {
 
   try {
     let transactionCode = await helper.genTransaction("CONVERSION", transaction);
+    const { newWeightedAverageRate } = require("../../../helper/utils/newAvgRate");
+    // Naye part ka rate = Σ(consumed qty × us part ka WAR) / final qty
+    // (pehle rate save nahi hota tha → naya part ₹0 pe inward hota tha aur uska WAR gir jata tha)
+    let consumedValue = 0;
 
     //OUT Components
     for (let i = 0; i < component_length; i++) {
@@ -98,10 +102,14 @@ router.post("/saveConversion", [auth.isAuthorized], async (req, res) => {
       }
 
       if (parseInt(totalIn) - parseInt(totalOut) >= parseInt(req.body.initial.qty_in[i])) {
+        const consumedRate = (await newWeightedAverageRate(req.body.initial.component_in[i])) || 0;
+        consumedValue += (Number(req.body.initial.qty_in[i]) || 0) * consumedRate;
+
         let stmt4 = await invtDB.query(
-          "INSERT INTO rm_location (company_branch,loc_out,in_module,trans_type,inward_type,components_id,qty,insert_by,insert_date,any_remark,out_transaction_id) VALUES (:branch,:loc_out,'PART-CONV','CONSUMPTION',:inward_type,:component,:qty,:insert_by,:insert_date,:remark,:out_transaction)",
+          "INSERT INTO rm_location (company_branch,loc_out,in_module,trans_type,inward_type,components_id,qty,insert_by,insert_date,any_remark,out_transaction_id,in_po_rate) VALUES (:branch,:loc_out,'PART-CONV','CONSUMPTION',:inward_type,:component,:qty,:insert_by,:insert_date,:remark,:out_transaction,:rate)",
           {
             replacements: {
+              rate: consumedRate,
               branch: req.branch,
               loc_out: req.body.initial.loc_in[i],
               inward_type: partInwardType,
@@ -128,10 +136,13 @@ router.post("/saveConversion", [auth.isAuthorized], async (req, res) => {
     }
 
     //IN Component
+    const finalQty = Number(req.body.final.qty_out) || 0;
+    const finalRate = finalQty > 0 ? consumedValue / finalQty : 0;
     let stmt3 = await invtDB.query(
-      "INSERT INTO rm_location (company_branch,loc_in,in_module,trans_type,inward_type, components_id,qty,insert_by,insert_date,any_remark,in_transaction_id) VALUES (:branch,:loc_in,'PART-CONV','INWARD', :inward_type,:component,:qty,:insert_by,:insert_date,:remark,:in_transaction)",
+      "INSERT INTO rm_location (company_branch,loc_in,in_module,trans_type,inward_type, components_id,qty,insert_by,insert_date,any_remark,in_transaction_id,in_po_rate) VALUES (:branch,:loc_in,'PART-CONV','INWARD', :inward_type,:component,:qty,:insert_by,:insert_date,:remark,:in_transaction,:rate)",
       {
         replacements: {
+          rate: finalRate,
           branch: req.branch,
           loc_in: req.body.final.loc_out,
           inward_type: partInwardType,
@@ -155,6 +166,7 @@ router.post("/saveConversion", [auth.isAuthorized], async (req, res) => {
     await transaction.commit();
     return res.json({ status: "success", success: true, message: "Conversion Completed", data: {} });
   } catch (error) {
+      await transaction.rollback().catch(() => {});
       return helper.errorResponse(res, error);
   }
 });
@@ -201,7 +213,7 @@ router.get("/fetch/conversion", [auth.isAuthorized], async (req, res) => {
       }
 
       stmt1 = await invtDB.query(
-        "SELECT admin_login.user_name, location_main.loc_name, rm_location.in_transaction_id, rm_location.qty, components.c_part_no, components.c_new_part_no, components.c_name, units.units_name, rm_location.insert_date FROM rm_location LEFT JOIN components ON components.component_key = rm_location.components_id LEFT JOIN units On units.units_id = components.c_uom LEFT JOIN admin_login ON admin_login.CustID = rm_location.insert_by LEFT JOIN location_main ON location_main.location_key = rm_location.loc_in WHERE rm_location.company_branch = :branch AND rm_location.in_module = 'PART-CONV' AND rm_location.trans_type = 'INWARD' AND DATE_FORMAT(rm_location.insert_date,'%Y-%m-%d') BETWEEN :from AND :to ORDER BY rm_location.ID DESC",
+        "SELECT rm_location.ID, rm_location.components_id, admin_login.user_name, location_main.loc_name, rm_location.in_transaction_id, rm_location.qty, components.c_part_no, components.c_new_part_no, components.c_name, units.units_name, rm_location.insert_date FROM rm_location LEFT JOIN components ON components.component_key = rm_location.components_id LEFT JOIN units On units.units_id = components.c_uom LEFT JOIN admin_login ON admin_login.CustID = rm_location.insert_by LEFT JOIN location_main ON location_main.location_key = rm_location.loc_in WHERE rm_location.company_branch = :branch AND rm_location.in_module = 'PART-CONV' AND rm_location.trans_type = 'INWARD' AND DATE_FORMAT(rm_location.insert_date,'%Y-%m-%d') BETWEEN :from AND :to ORDER BY rm_location.ID DESC",
         {
           replacements: { branch: req.branch, from: fromdate, to: todate },
           type: invtDB.QueryTypes.SELECT,
@@ -236,18 +248,32 @@ router.get("/fetch/conversion", [auth.isAuthorized], async (req, res) => {
     const transactionIds = stmt1.map((item) => item.in_transaction_id);
 
     const stmt2 = await invtDB.query(
-      "SELECT rm_location.qty, location_main.loc_name, components.c_part_no, components.c_new_part_no, components.c_name, units.units_name, rm_location.out_transaction_id FROM rm_location LEFT JOIN components ON components.component_key = rm_location.components_id LEFT JOIN units On units.units_id = components.c_uom LEFT JOIN location_main ON location_main.location_key = rm_location.loc_out WHERE rm_location.in_module = 'PART-CONV' AND rm_location.trans_type = 'CONSUMPTION' AND rm_location.out_transaction_id IN (:transactions) ORDER BY rm_location.ID DESC",
+      "SELECT rm_location.ID, rm_location.components_id, rm_location.in_po_rate, rm_location.insert_date, rm_location.qty, location_main.loc_name, components.c_part_no, components.c_new_part_no, components.c_name, units.units_name, rm_location.out_transaction_id FROM rm_location LEFT JOIN components ON components.component_key = rm_location.components_id LEFT JOIN units On units.units_id = components.c_uom LEFT JOIN location_main ON location_main.location_key = rm_location.loc_out WHERE rm_location.in_module = 'PART-CONV' AND rm_location.trans_type = 'CONSUMPTION' AND rm_location.out_transaction_id IN (:transactions) ORDER BY rm_location.ID DESC",
       {
         replacements: { transactions: transactionIds },
         type: invtDB.QueryTypes.SELECT,
       },
     );
 
+    // Consumed part ka rate: save hua in_po_rate, warna us row tak ka WAR (purani entries me rate save nahi hota tha)
+    const { newWeightedAverageRate } = require("../../../helper/utils/newAvgRate");
+    for (const row of stmt2) {
+      row.avr_rate = Number(row.in_po_rate) > 0
+        ? Number(row.in_po_rate)
+        : await newWeightedAverageRate(row.components_id, row.insert_date, row.ID);
+    }
+
+    // Final part ka weighted average rate — is conversion inward tak (inclusive)
+    for (const item of stmt1) {
+      item.weighted_rate = await newWeightedAverageRate(item.components_id, item.insert_date, item.ID);
+    }
+
     const result = stmt1.map((item, index) => {
       const relatedStmt2 = stmt2.filter(
         (consumptionItem) =>
           consumptionItem.out_transaction_id === item.in_transaction_id,
       );
+      const consumedValue = relatedStmt2.reduce((s, c) => s + (Number(c.qty) || 0) * (Number(c.avr_rate) || 0), 0);
 
       return {
         serial_no: index + 1,
@@ -260,12 +286,16 @@ router.get("/fetch/conversion", [auth.isAuthorized], async (req, res) => {
         txn_by: item.user_name,
         txn_id: item.in_transaction_id,
         drop_location: item.loc_name,
+        // naye part ka rate = Σ(consumed qty × rate) / final qty
+        final_rate: Number(item.qty) > 0 ? consumedValue / Number(item.qty) : 0,
+        weighted_rate: item.weighted_rate,
         consumption: relatedStmt2.map((consumptionItem, index) => ({
           serial_no: index + 1,
           uom: consumptionItem.units_name,
           consump_part_code: consumptionItem.c_part_no,
           consump_part_name: consumptionItem.c_name,
           consump_qty: consumptionItem.qty,
+          avr_rate: consumptionItem.avr_rate,
           pick_location: consumptionItem.loc_name,
         })),
       };
