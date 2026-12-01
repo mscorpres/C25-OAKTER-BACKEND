@@ -1042,7 +1042,8 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
       if (tdsCode && tdsMap[tdsCode]) {
         const masterTds = tdsMap[tdsCode];
         tdsPercent = masterTds.tds_percent || 0;
-        itemTdsAmount = roundTo2((value * tdsPercent) / 100);
+        // itemTdsAmount = roundTo2((value * tdsPercent) / 100);
+        itemTdsAmount = Math.ceil(roundTo2((value * tdsPercent) / 100));
 
         rowTdsDetails.push({
           tdsCode: masterTds.tds_code,
