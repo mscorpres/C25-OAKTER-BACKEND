@@ -628,96 +628,111 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
     if (!req.file || !req.file.path) {
       return res.json({
         code: 400,
-        message:"No file uploaded. Please upload an Excel file.",
+        message: "No file uploaded. Please upload an Excel file.",
         status: "error",
         success: false,
       });
     }
- 
+
     const filePath = req.file.path;
     const cleanup = () => {
-      try { fs.unlinkSync(filePath); } catch (_) { }
+      try {
+        fs.unlinkSync(filePath);
+      } catch (_) {}
     };
- 
+
     const requiredColumns = [
-      "Date", "Part Code", "Vendor Code", "Voucher No.", "Voucher Ref. No.",
-      "GSTIN/UIN", "Narration", "Quantity", "UOM", "Rate", "Value", "TDS",
-      "GL_Name","DN_Status"
+      "Date",
+      "Part Code",
+      "Vendor Code",
+      "Voucher No.",
+      "Voucher Ref. No.",
+      "GSTIN/UIN",
+      "Narration",
+      "Quantity",
+      "UOM",
+      "Rate",
+      "Value",
+      "TDS",
+      "GL_Name",
+      "DN_Status",
     ];
     const MAX_ROWS = 1000;
     const MAX_NARRATION_LENGTH = 200;
- 
-    const workbook = xlsx.readFile(filePath, { cellDates: true });
+
+    // Do NOT pass { cellDates: true } so Excel dates remain exact serial numbers without timezone/LMT drift
+    const workbook = xlsx.readFile(filePath);
     if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
       cleanup();
       return res.json({
         code: 400,
-        message:"Excel file is empty or invalid.",
+        message: "Excel file is empty or invalid.",
         status: "error",
         success: false,
       });
     }
- 
+
     const worksheet = workbook.Sheets[workbook.SheetNames[0]];
     if (!worksheet || !worksheet["!ref"]) {
       cleanup();
       return res.json({
         code: 400,
-        message:"Excel sheet is empty.",
+        message: "Excel sheet is empty.",
         status: "error",
         success: false,
       });
     }
- 
+
     const range = xlsx.utils.decode_range(worksheet["!ref"]);
     const rawHeaders = [];
     for (let col = range.s.c; col <= range.e.c; col++) {
       const cell = worksheet[xlsx.utils.encode_cell({ r: 0, c: col })];
       rawHeaders.push(cell ? String(cell.v).trim() : "");
     }
- 
+
     const missingHeaders = requiredColumns.filter(
-      (reqCol) => !rawHeaders.some((h) => h.toUpperCase() === reqCol.toUpperCase())
+      (reqCol) =>
+        !rawHeaders.some((h) => h.toUpperCase() === reqCol.toUpperCase())
     );
- 
+
     if (missingHeaders.length > 0) {
       cleanup();
       return res.json({
         code: 400,
-        message:`Missing required columns: ${missingHeaders.join(", ")}`,
+        message: `Missing required columns: ${missingHeaders.join(", ")}`,
         status: "error",
         success: false,
       });
     }
- 
+
     const colIndexMap = {};
     rawHeaders.forEach((header, idx) => {
       colIndexMap[header.toUpperCase()] = idx;
     });
- 
+
     const allRows = xlsx.utils.sheet_to_json(worksheet, { header: 1 });
     const data = allRows.slice(1);
- 
+
     if (data.length === 0) {
       cleanup();
       return res.status(400).json({
         code: 400,
-        message:"Excel file contains no data rows.",
+        message: "Excel file contains no data rows.",
         status: "error",
         success: false,
       });
     }
- 
+
     if (data.length > MAX_ROWS) {
       cleanup();
       return res.status(400).json({
         code: 400,
-        message:`Excel file exceeds max limit of ${MAX_ROWS} rows.`,
+        message: `Excel file exceeds max limit of ${MAX_ROWS} rows.`,
         status: "error",
         success: false,
       });
     }
- 
+
     const normalizeAmount = (val) => {
       if (val === null || val === undefined || val === "--") return 0;
       if (typeof val === "string") {
@@ -729,19 +744,78 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
       const num = Number(val);
       return isNaN(num) ? 0 : roundTo2(num);
     };
- 
+
     const isBlank = (val) =>
       val === null || val === undefined || String(val).trim() === "";
+
+    const formatExcelDate = (val) => {
+      if (val === null || val === undefined || val === "") return null;
+
+      // Case 1: Native Excel serial number (e.g. 46296 -> "01-10-2026")
+      if (typeof val === "number" && !isNaN(val)) {
+        const parsed = xlsx.SSF.parse_date_code(val);
+        if (!parsed || !parsed.y || !parsed.m || !parsed.d) return null;
+        const dd = String(parsed.d).padStart(2, "0");
+        const mm = String(parsed.m).padStart(2, "0");
+        const yyyy = String(parsed.y).padStart(4, "0");
+        const formatted = `${dd}-${mm}-${yyyy}`;
+        return moment(formatted, "DD-MM-YYYY", true).isValid()
+          ? formatted
+          : null;
+      }
+
+      // Case 2: JS Date fallback (rounds to nearest minute to neutralize SheetJS 10s LMT drift)
+      if (val instanceof Date && !isNaN(val.getTime())) {
+        const roundedMs = Math.round(val.getTime() / 60000) * 60000;
+        return moment(roundedMs).tz("Asia/Kolkata").format("DD-MM-YYYY");
+      }
+
+      // Case 3: Text date string entered in Excel
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (!trimmed) return null;
+
+        if (/^\d+(\.\d+)?$/.test(trimmed)) {
+          return formatExcelDate(Number(trimmed));
+        }
+
+        const acceptedFormats = [
+          "DD-MM-YYYY",
+          "D-M-YYYY",
+          "DD/MM/YYYY",
+          "D/M/YYYY",
+          "DD.MM.YYYY",
+          "YYYY-MM-DD",
+          "YYYY/MM/DD",
+          "DD-MMM-YYYY",
+          "DD-MMM-YY",
+          "D-MMM-YYYY",
+          "DD MMM YYYY",
+        ];
+        const m = moment(trimmed, acceptedFormats, true);
+        return m.isValid() ? m.format("DD-MM-YYYY") : null;
+      }
+
+      return null;
+    };
 
     for (const row of data) {
       while (row.length < rawHeaders.length) row.push(undefined);
     }
- 
-    const vendorCodes = [...new Set(data.map((r) => r[colIndexMap["VENDOR CODE"]]).filter(Boolean))];
-    const partCodesList = [...new Set(data.map((r) => r[colIndexMap["PART CODE"]]).filter(Boolean))];
-    const glCodes = [...new Set(data.map((r) => r[colIndexMap["GL_NAME"]]).filter(Boolean))];
-    const tdsCodes = [...new Set(data.map((r) => r[colIndexMap["TDS"]]).filter(Boolean))];
- 
+
+    const vendorCodes = [
+      ...new Set(data.map((r) => r[colIndexMap["VENDOR CODE"]]).filter(Boolean)),
+    ];
+    const partCodesList = [
+      ...new Set(data.map((r) => r[colIndexMap["PART CODE"]]).filter(Boolean)),
+    ];
+    const glCodes = [
+      ...new Set(data.map((r) => r[colIndexMap["GL_NAME"]]).filter(Boolean)),
+    ];
+    const tdsCodes = [
+      ...new Set(data.map((r) => r[colIndexMap["TDS"]]).filter(Boolean)),
+    ];
+
     let vendorMap = new Map();
     if (vendorCodes.length > 0) {
       const vendorRows = await tallyDB.query(
@@ -753,7 +827,7 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
       );
       vendorMap = new Map(vendorRows.map((v) => [v.code, v]));
     }
- 
+
     let partMap = new Map();
     if (partCodesList.length > 0) {
       const [partRows] = await invtDB.query(
@@ -762,7 +836,7 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
       );
       partMap = new Map(partRows.map((p) => [p.c_part_no, p]));
     }
- 
+
     let glNameMap = {};
     if (glCodes.length > 0) {
       const glRows = await tallyDB.query(
@@ -773,13 +847,17 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
         }
       );
       glNameMap = glRows.reduce((acc, r) => {
-        const itemObj = { key: r.ledger_key, name: r.ladger_name, code: r.code };
+        const itemObj = {
+          key: r.ledger_key,
+          name: r.ladger_name,
+          code: r.code,
+        };
         if (r.code) acc[r.code] = itemObj;
         if (r.ledger_key) acc[r.ledger_key] = itemObj;
         return acc;
       }, {});
     }
- 
+
     let tdsMap = {};
     if (tdsCodes.length > 0) {
       const tdsRows = await tallyDB.query(
@@ -806,13 +884,13 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
         return acc;
       }, {});
     }
- 
+
     const debitNotesGroupMap = new Map();
- 
+
     for (let rowIndex = 0; rowIndex < data.length; rowIndex++) {
       const row = data[rowIndex];
       const rowNumber = rowIndex + 2;
- 
+
       const dateVal = row[colIndexMap["DATE"]];
       const partCode = row[colIndexMap["PART CODE"]];
       const vendorCode = row[colIndexMap["VENDOR CODE"]];
@@ -824,88 +902,148 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
       const rawRate = row[colIndexMap["RATE"]];
       const dnStatus = row[colIndexMap["DN_STATUS"]];
 
-      const dnStatusArr = ["A","C"];
-
-      if (!dnStatusArr.includes(dnStatus.toUpperCase())) {
-        cleanup();
-        return res.json({ message: `Validation Failed: Invalid or missing DN_STATUS "${dnStatus}" at row [${rowNumber}]`, status: "error", success: false });
-      }
- 
       // Validation logic
+      if (isBlank(dnStatus)) {
+        cleanup();
+        return res.json({
+          message: `Validation Failed: DN_STATUS is required at row [${rowNumber}]`,
+          status: "error",
+          success: false,
+        });
+      }
+
+      const normalizedDnStatus = String(dnStatus).trim().toUpperCase();
+      if (!["A", "C"].includes(normalizedDnStatus)) {
+        cleanup();
+        return res.json({
+          message: `Validation Failed: Invalid DN_STATUS "${dnStatus}" at row [${rowNumber}]`,
+          status: "error",
+          success: false,
+        });
+      }
+
       if (isBlank(dateVal)) {
         cleanup();
-        return res.json({ message:`Validation Failed: Date is required at row [${rowNumber}]`, status: "error", success: false });
-      }
-      if (isBlank(voucherNo)) {
-        cleanup();
-        return res.json({  message: `Validation Failed: Voucher No. is required at row [${rowNumber}]`, status: "error", success: false });
-      }
-      if (isBlank(vendorCode) || !vendorMap.has(vendorCode)) {
-        cleanup();
-        return res.json({ message: `Validation Failed: Invalid or missing Vendor Code "${vendorCode}" at row [${rowNumber}]`, status: "error", success: false });
-      }
-      if (isBlank(partCode) || !partMap.has(partCode)) {
-        cleanup();
-        return res.json({  message: `Validation Failed: Invalid or missing Part Code "${partCode}" at row [${rowNumber}]`, status: "error", success: false });
-      }
-      if (isBlank(gstin)) {
-        cleanup();
-        return res.json({ message: `Validation Failed: GSTIN/UIN is required at row [${rowNumber}]`, status: "error", success: false });
-      }
-      if (isBlank(glCodeKey) || !glNameMap[glCodeKey]) {
-        cleanup();
-        return res.json({ message: `Validation Failed: Invalid or missing GL_NAME "${glCodeKey}" at row [${rowNumber}]`, status: "error", success: false });
-      }
-      if (!isBlank(narration) && String(narration).length > MAX_NARRATION_LENGTH) {
-        cleanup();
-        return res.json({ message: `Validation Failed: Narration exceeds ${MAX_NARRATION_LENGTH} characters at row [${rowNumber}]`, status: "error", success: false });
+        return res.json({
+          message: `Validation Failed: Date is required at row [${rowNumber}]`,
+          status: "error",
+          success: false,
+        });
       }
 
-      if(isBlank(dnStatus)){
+      const formattedDate = formatExcelDate(dateVal);
+      if (!formattedDate) {
         cleanup();
-        return res.json({ message: `Validation Failed: DN_STATUS is required at row [${rowNumber}]`, status: "error", success: false });
+        return res.json({
+          message: `Validation Failed: Invalid Date "${dateVal}" at row [${rowNumber}]. Expected a valid date (DD-MM-YYYY).`,
+          status: "error",
+          success: false,
+        });
       }
- 
+
+      if (isBlank(voucherNo)) {
+        cleanup();
+        return res.json({
+          message: `Validation Failed: Voucher No. is required at row [${rowNumber}]`,
+          status: "error",
+          success: false,
+        });
+      }
+
+      if (isBlank(vendorCode) || !vendorMap.has(vendorCode)) {
+        cleanup();
+        return res.json({
+          message: `Validation Failed: Invalid or missing Vendor Code "${vendorCode}" at row [${rowNumber}]`,
+          status: "error",
+          success: false,
+        });
+      }
+
+      if (isBlank(partCode) || !partMap.has(partCode)) {
+        cleanup();
+        return res.json({
+          message: `Validation Failed: Invalid or missing Part Code "${partCode}" at row [${rowNumber}]`,
+          status: "error",
+          success: false,
+        });
+      }
+
+      if (isBlank(gstin)) {
+        cleanup();
+        return res.json({
+          message: `Validation Failed: GSTIN/UIN is required at row [${rowNumber}]`,
+          status: "error",
+          success: false,
+        });
+      }
+
+      if (isBlank(glCodeKey) || !glNameMap[glCodeKey]) {
+        cleanup();
+        return res.json({
+          message: `Validation Failed: Invalid or missing GL_NAME "${glCodeKey}" at row [${rowNumber}]`,
+          status: "error",
+          success: false,
+        });
+      }
+
+      if (
+        !isBlank(narration) &&
+        String(narration).length > MAX_NARRATION_LENGTH
+      ) {
+        cleanup();
+        return res.json({
+          message: `Validation Failed: Narration exceeds ${MAX_NARRATION_LENGTH} characters at row [${rowNumber}]`,
+          status: "error",
+          success: false,
+        });
+      }
+
       const quantity = normalizeAmount(rawQuantity);
       if (quantity <= 0) {
         cleanup();
-        return res.json({ message: `Validation Failed: Quantity is required and must be > 0 at row [${rowNumber}]`, status: "error", success: false });
+        return res.json({
+          message: `Validation Failed: Quantity is required and must be > 0 at row [${rowNumber}]`,
+          status: "error",
+          success: false,
+        });
       }
- 
+
       const rate = normalizeAmount(rawRate);
       if (rate <= 0) {
         cleanup();
-        return res.status(400).json({ message: `Validation Failed: Rate is required and must be > 0 at row [${rowNumber}]`, status: "error", success: false });
+        return res.status(400).json({
+          message: `Validation Failed: Rate is required and must be > 0 at row [${rowNumber}]`,
+          status: "error",
+          success: false,
+        });
       }
 
- 
       const value = normalizeAmount(row[colIndexMap["VALUE"]]);
       const igst = normalizeAmount(row[colIndexMap["IGST_INPUT_REVERSAL"]]);
       const sgst = normalizeAmount(row[colIndexMap["SGST_INPUT_REVERSAL"]]);
       const cgst = normalizeAmount(row[colIndexMap["CGST_INPUT_REVERSAL"]]);
- 
+
       // ── Single signed Round_off column ──
       // Negative value => debit, Positive value => credit
       const roundOffRaw = normalizeAmount(row[colIndexMap["ROUND_OFF"]]);
       const roundOffDebit = roundOffRaw < 0 ? Math.abs(roundOffRaw) : 0;
       const roundOffCredit = roundOffRaw > 0 ? roundOffRaw : 0;
- 
+
       const vendorInfo = vendorMap.get(vendorCode);
       const partInfo = partMap.get(partCode);
       const glInfo = glNameMap[glCodeKey] || null;
- 
+
       // TDS Calculation (Treating 2 as 2%, 0.1 as 0.1%)
       const tdsCode = row[colIndexMap["TDS"]];
       const rowTdsDetails = [];
       let itemTdsAmount = 0;
       let tdsPercent = 0;
- 
+
       if (tdsCode && tdsMap[tdsCode]) {
         const masterTds = tdsMap[tdsCode];
         tdsPercent = masterTds.tds_percent || 0;
         itemTdsAmount = roundTo2((value * tdsPercent) / 100);
-        // itemTdsAmount = Math.ceil((value * tdsPercent) / 100);
- 
+
         rowTdsDetails.push({
           tdsCode: masterTds.tds_code,
           tdsPercent: tdsPercent,
@@ -919,7 +1057,7 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
           },
         });
       }
- 
+
       const itemObj = {
         partCode,
         partName: partInfo.c_name,
@@ -933,14 +1071,14 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
         tdsDetails: rowTdsDetails,
         tdsAmount: itemTdsAmount,
       };
- 
+
       // Grouping Key based on Voucher No + Vendor Code
-      const groupKey = `${voucherNo.trim().toUpperCase()}_${vendorCode.trim().toUpperCase()}`;
- 
+      const groupKey = `${String(voucherNo).trim().toUpperCase()}_${String(vendorCode).trim().toUpperCase()}`;
+
       if (!debitNotesGroupMap.has(groupKey)) {
         debitNotesGroupMap.set(groupKey, {
           voucherNo,
-          date: dateVal,
+          date: formattedDate,
           vendorCode: vendorInfo.ledger_key,
           venName: vendorInfo.ladger_name,
           venRegisterId: vendorCode,
@@ -955,50 +1093,474 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
           roundOff: roundOffRaw,
           taxableValue: value,
           totalTdsAmount: itemTdsAmount,
-          totalValue: roundTo2(value + igst + sgst + cgst - itemTdsAmount + roundOffCredit - roundOffDebit),
-          dnStatus: dnStatus == "A" ? "ACTIVE" : "CANCELLED",
+          totalValue: roundTo2(
+            value +
+              igst +
+              sgst +
+              cgst -
+              itemTdsAmount +
+              roundOffCredit -
+              roundOffDebit
+          ),
+          dnStatus: normalizedDnStatus === "A" ? "ACTIVE" : "CANCELLED",
         });
       } else {
         const existingGroup = debitNotesGroupMap.get(groupKey);
         existingGroup.items.push(itemObj);
 
-        existingGroup.taxableValue = roundTo2(existingGroup.taxableValue + value);
-        existingGroup.totalTdsAmount = roundTo2(existingGroup.totalTdsAmount + itemTdsAmount);
-        existingGroup.taxes.igstInputReversal = roundTo2(existingGroup.taxes.igstInputReversal + igst);
-        existingGroup.taxes.sgstInputReversal = roundTo2(existingGroup.taxes.sgstInputReversal + sgst);
-        existingGroup.taxes.cgstInputReversal = roundTo2(existingGroup.taxes.cgstInputReversal + cgst);
+        existingGroup.taxableValue = roundTo2(
+          existingGroup.taxableValue + value
+        );
+        existingGroup.totalTdsAmount = roundTo2(
+          existingGroup.totalTdsAmount + itemTdsAmount
+        );
+        existingGroup.taxes.igstInputReversal = roundTo2(
+          existingGroup.taxes.igstInputReversal + igst
+        );
+        existingGroup.taxes.sgstInputReversal = roundTo2(
+          existingGroup.taxes.sgstInputReversal + sgst
+        );
+        existingGroup.taxes.cgstInputReversal = roundTo2(
+          existingGroup.taxes.cgstInputReversal + cgst
+        );
         existingGroup.roundOff = roundTo2(existingGroup.roundOff + roundOffRaw);
-        const currentItemTotal = value + igst + sgst + cgst - itemTdsAmount + roundOffCredit - roundOffDebit;
-        existingGroup.totalValue = roundTo2(existingGroup.totalValue + currentItemTotal);
+        const currentItemTotal =
+          value +
+          igst +
+          sgst +
+          cgst -
+          itemTdsAmount +
+          roundOffCredit -
+          roundOffDebit;
+        existingGroup.totalValue = roundTo2(
+          existingGroup.totalValue + currentItemTotal
+        );
       }
     }
- 
+
     cleanup();
- 
+
     const debitNotes = Array.from(debitNotesGroupMap.values());
- 
+
     return res.json({
       code: 200,
-      success:true,
+      success: true,
       data: { debitNotes },
       message: "Excel file processed successfully.",
       status: "success",
     });
- 
   } catch (error) {
     console.log(error);
     if (req.file && req.file.path) {
-      try { fs.unlinkSync(req.file.path); } catch (_) { }
+      try {
+        fs.unlinkSync(req.file.path);
+      } catch (_) {}
     }
     return res.json({
       code: 500,
-      message: "Internal Error! If this persists, contact your system administrator.",
+      message:
+        "Internal Error! If this persists, contact your system administrator.",
       error: error.message,
       status: "error",
       success: false,
     });
   }
 });
+
+router.post(
+  "/create-bulk-debit-note",
+  [auth.isAuthorized],
+  async (req, res) => {
+    let validation = new Validator(req.body, {
+      debitNotes: "required|array|min:1",
+      "debitNotes.*.vendorCode": "required",
+      "debitNotes.*.gstin": "required",
+      "debitNotes.*.date": "required",
+      "debitNotes.*.items": "required|array|min:1",
+      "debitNotes.*.items.*.partCode": "required",
+      "debitNotes.*.items.*.quantity": "required|numeric",
+      "debitNotes.*.items.*.rate": "required|numeric",
+      "debitNotes.*.items.*.value": "required|numeric",
+      "debitNotes.*.items.*.glDetails.key": "required",
+      "debitNotes.*.dnStatus": "required",
+    });
+
+    if (validation.fails()) {
+      return res.json({
+        code: 500,
+        status: "error",
+        message: validation.errors.all(),
+      });
+    }
+
+    const FIXED_LEDGERS = {
+      cgst: "TP833329493527",
+      sgst: "TP169441804733",
+      igst: "TP145525070328",
+      roundOff: "TP558350023869",
+    };
+
+    const insert_by = req.logedINUser;
+    const insert_date = moment(new Date())
+      .tz("Asia/Kolkata")
+      .format("YYYY-MM-DD HH:mm:ss");
+
+    const transaction = await tallyDB.transaction();
+
+    try {
+      const debitNotesInput = req.body.debitNotes;
+      const createdNotes = [];
+
+      // Helper: Get next debit voucher number
+      const getNextDebitNo = async () => {
+        const stmt_number = await tallyDB.query(
+          "SELECT * FROM `tally_numbering` WHERE `for_number` = 'DEBIT' FOR UPDATE",
+          { type: tallyDB.QueryTypes.SELECT, transaction }
+        );
+
+        let debit_no;
+
+        if (stmt_number.length > 0) {
+          let suffix = parseInt(stmt_number[0].suffix) + 1;
+          suffix = suffix
+            .toString()
+            .padStart(parseInt(stmt_number[0].number_length_limit), "0");
+          debit_no = `${stmt_number[0].prefix}/${stmt_number[0].session}/${suffix}`;
+
+          await tallyDB.query(
+            "UPDATE `tally_numbering` SET `suffix` = `suffix`+1 WHERE `for_number` = 'DEBIT'",
+            { type: tallyDB.QueryTypes.UPDATE, transaction }
+          );
+        } else {
+          const currYear = parseInt(
+            new Date().getFullYear().toString().substr(2, 2)
+          );
+          const session = `${currYear}-${currYear + 1}`;
+          debit_no = `DN/${session}/0001`;
+
+          await tallyDB.query(
+            "INSERT INTO `tally_numbering` (`for_number`, `prefix`, `session`, `suffix`, `number_length_limit`) VALUES ('DEBIT', 'DN', :session, '0001', 4)",
+            {
+              replacements: { session },
+              type: tallyDB.QueryTypes.INSERT,
+              transaction,
+            }
+          );
+        }
+
+        return debit_no;
+      };
+
+      // Helper: Insert line item into tally_ledger_data
+      const insertLedgerLine = async ({
+        txnType,
+        ladger_key,
+        debit = 0,
+        credit = 0,
+        module_used = "--",
+        debit_key,
+        effective_date,
+        comment = "--",
+        dnStatus = "ACTIVE",
+      }) => {
+        await tallyDB.query(
+          `INSERT INTO \`tally_ledger_data\` (
+            txn_type, ladger_key, debit, credit, module_used, debit_key, insert_date, 
+            which_module, ledger_data_status, ref_date, insert_by, comment, DN_Status
+          ) VALUES (
+            :txnType, :ladger_key, :debit, :credit, :module_used, :debit_key, :insert_date, 
+            :which_module, :ledger_data_status, :effective_date, :insert_by, :comment, :dnStatus
+          )`,
+          {
+            replacements: {
+              txnType,
+              ladger_key,
+              debit,
+              credit,
+              module_used,
+              debit_key,
+              insert_date,
+              which_module: "DE",
+              ledger_data_status: "--",
+              effective_date,
+              insert_by,
+              comment,
+              dnStatus,
+            },
+            type: tallyDB.QueryTypes.INSERT,
+            transaction,
+          }
+        );
+      };
+
+      // Loop through each Debit Note in the array
+      for (let n = 0; n < debitNotesInput.length; n++) {
+        const note = debitNotesInput[n];
+
+        // ── Normalize dnStatus to DB ENUM ('ACTIVE' | 'CANCELLED') ──
+        const rawStatus = String(note.dnStatus || note.DN_Status || "")
+          .trim()
+          .toUpperCase();
+        const dnStatus =
+          rawStatus === "CANCEL" ||
+          rawStatus === "CANCELLED" ||
+          rawStatus === "CANCELED"
+            ? "CANCELLED"
+            : "ACTIVE";
+
+        if (!note.items || note.items.length === 0) {
+          await transaction.rollback();
+          return res.json({
+            code: 500,
+            status: "error",
+            message: `Debit note at index [${n}] (voucher "${note.voucherNo || "-"}") has no items.`,
+          });
+        }
+
+        const noteGstin = note.gstin || "--";
+        const taxes = note.taxes || {};
+        const igst = Number(taxes.igstInputReversal || 0);
+        const sgst = Number(taxes.sgstInputReversal || 0);
+        const cgst = Number(taxes.cgstInputReversal || 0);
+
+        // ── Single signed Round_off value ──
+        // Negative => debit, Positive => credit
+        const roundOffValue = Number(note.roundOff || 0);
+        const roundOffDebit = roundOffValue < 0 ? Math.abs(roundOffValue) : 0;
+        const roundOffCredit = roundOffValue > 0 ? roundOffValue : 0;
+
+        const taxableValue = Number(note.taxableValue || 0);
+        const totalTdsAmount = Number(note.totalTdsAmount || 0);
+        const totalValue = Number(note.totalValue || 0);
+
+        // Debit / Credit Balance check
+        const calculated_debit = totalValue + roundOffDebit + totalTdsAmount;
+        const calculated_credit =
+          taxableValue + igst + cgst + sgst + roundOffCredit;
+
+        if (
+          Math.abs(
+            Number(calculated_debit.toFixed(2)) -
+              Number(calculated_credit.toFixed(2))
+          ) > 1
+        ) {
+          await transaction.rollback();
+          return res.json({
+            code: 500,
+            status: "error",
+            message: `Debit(${calculated_debit.toFixed(2)}) And Credit Value(${calculated_credit.toFixed(2)}) Not Matched for voucher "${note.voucherNo || "-"}" (index [${n}])!!!`,
+          });
+        }
+
+        const invoiceMoment = moment(note.date, "DD-MM-YYYY", true);
+
+        if (!invoiceMoment.isValid()) {
+          await transaction.rollback();
+          return res.json({
+            code: 400,
+            status: "error",
+            message: `Invalid date "${note.date}" for voucher "${note.voucherNo || "-"}" (index [${n}]). Expected format: DD-MM-YYYY`,
+          });
+        }
+
+        const effective_date = invoiceMoment.format("YYYY-MM-DD");
+
+        const debit_no = await getNextDebitNo();
+        const vbt_debit_key = debit_no;
+        let txnType = "--";
+
+        // ── 1. Insert Item Entries ──
+        for (let i = 0; i < note.items.length; i++) {
+          const item = note.items[i];
+
+          const componentData = await invtDB.query(
+            `SELECT c_type FROM components WHERE component_key = :componentKey OR c_part_no = :partCode LIMIT 1`,
+            {
+              replacements: {
+                componentKey: item.componentKey || item.partCode,
+                partCode: item.partCode,
+              },
+              type: invtDB.QueryTypes.SELECT,
+            }
+          );
+
+          if (componentData.length === 0) {
+            await transaction.rollback();
+            return res.json({
+              code: 500,
+              status: "error",
+              message: `Component ${item.partCode} not found in components master`,
+            });
+          }
+
+          txnType =
+            componentData[0].c_type === "R"
+              ? "RAW"
+              : componentData[0].c_type === "S"
+                ? "SER"
+                : "--";
+
+          const itemTds = (item.tdsDetails && item.tdsDetails[0]) || null;
+          const itemTdsAmount = Number(
+            item.tdsAmount || (itemTds ? itemTds.tdsAmount : 0) || 0
+          );
+
+          if (Number(item.value || 0) > 0) {
+            if (
+              !item.glDetails ||
+              !item.glDetails.key ||
+              item.glDetails.key === "--"
+            ) {
+              await transaction.rollback();
+              return res.json({
+                code: 500,
+                success: false,
+                status: "error",
+                message: `Something wrong!!! (GL OPTION) — part "${item.partCode}" in voucher "${note.voucherNo || "-"}"`,
+              });
+            }
+
+            await insertLedgerLine({
+              txnType,
+              ladger_key: item.glDetails.key,
+              debit: 0,
+              credit: item.value || 0,
+              module_used: vbt_debit_key,
+              debit_key: "--",
+              effective_date,
+              comment: item.narration || note.narration || "--",
+              dnStatus,
+            });
+          }
+
+          // TDS Entry
+          if (itemTdsAmount > 0) {
+            if (
+              !itemTds ||
+              !itemTds.masterDetails ||
+              !itemTds.masterDetails.gl_key
+            ) {
+              await transaction.rollback();
+              return res.json({
+                code: 500,
+                status: "error",
+                message: {
+                  msg: `Something wrong!!! (TDS OPTION) — part "${item.partCode}" in voucher "${note.voucherNo || "-"}"`,
+                },
+              });
+            }
+
+            await insertLedgerLine({
+              txnType,
+              ladger_key: itemTds.masterDetails.gl_key,
+              debit: itemTdsAmount,
+              credit: 0,
+              module_used: vbt_debit_key,
+              debit_key: "--",
+              effective_date,
+              dnStatus,
+            });
+          }
+        }
+
+        // ── 2. Tax / Round-Off Entries ──
+        if (cgst > 0) {
+          await insertLedgerLine({
+            txnType,
+            ladger_key: FIXED_LEDGERS.cgst,
+            debit: 0,
+            credit: cgst,
+            module_used: vbt_debit_key,
+            debit_key: "--",
+            effective_date,
+            dnStatus,
+          });
+        }
+
+        if (sgst > 0) {
+          await insertLedgerLine({
+            txnType,
+            ladger_key: FIXED_LEDGERS.sgst,
+            debit: 0,
+            credit: sgst,
+            module_used: vbt_debit_key,
+            debit_key: "--",
+            effective_date,
+            dnStatus,
+          });
+        }
+
+        if (igst > 0) {
+          await insertLedgerLine({
+            txnType,
+            ladger_key: FIXED_LEDGERS.igst,
+            debit: 0,
+            credit: igst,
+            module_used: vbt_debit_key,
+            debit_key: "--",
+            effective_date,
+            dnStatus,
+          });
+        }
+
+        // ── Round-Off (single signed value) ──
+        // roundOff > 0 -> credit, roundOff < 0 -> debit
+        if (roundOffValue !== 0) {
+          await insertLedgerLine({
+            txnType,
+            ladger_key: FIXED_LEDGERS.roundOff,
+            debit: roundOffDebit,
+            credit: roundOffCredit,
+            module_used: vbt_debit_key,
+            debit_key: "--",
+            effective_date,
+            dnStatus,
+          });
+        }
+
+        // ── 3. Vendor Entry ──
+        await insertLedgerLine({
+          txnType,
+          ladger_key: note.vendorCode,
+          debit: totalValue,
+          credit: 0,
+          module_used: vbt_debit_key,
+          debit_key: "--",
+          effective_date,
+          dnStatus,
+        });
+
+        createdNotes.push({
+          debitNo: debit_no,
+          originalVoucherNo: note.voucherNo || null,
+          vendorCode: note.vendorCode,
+          totalValue,
+          totalTdsAmount,
+        });
+      }
+
+      await transaction.commit();
+
+      return res.json({
+        code: 200,
+        success: true,
+        status: "success",
+        message: "Insertion Successful",
+        data: { debitNotes: createdNotes },
+      });
+    } catch (error) {
+      console.log(error);
+      await transaction.rollback();
+      return res.json({
+        code: 500,
+        status: "error",
+        message:
+          "Internal Error<br/>If this condition persists, contact your system administrator",
+        err: error.stack,
+      });
+    }
+  }
+);
  
  
 router.post("/create-bulk-debit-note", [auth.isAuthorized], async (req, res) => {
