@@ -262,7 +262,8 @@ router.get("/fetch/conversion", [auth.isAuthorized], async (req, res) => {
         final_label: item.c_name,
         final_part: item.c_part_no,
         final_new_part: item.c_new_part_no,
-        final_qty: item.qty,        
+        final_qty: item.qty,
+        prod_rate: rateMap[item.components_id] ?? "0",
         uom: item.units_name,
         txn_dt: moment(item.insert_date).format("DD-MM-YYYY HH:mm:ss"),
         txn_by: item.user_name,
@@ -274,7 +275,7 @@ router.get("/fetch/conversion", [auth.isAuthorized], async (req, res) => {
           consump_part_code: consumptionItem.c_part_no,
           consump_part_name: consumptionItem.c_name,
           consump_qty: consumptionItem.qty,
-          avg_rate: rateMap[item.components_id] ?? "0",
+          consump_rate: rateMap[consumptionItem.components_id] ?? "0",
           pick_location: consumptionItem.loc_name,
         })),
       };
