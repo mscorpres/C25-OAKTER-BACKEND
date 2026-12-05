@@ -1,8 +1,77 @@
-const { invtDB } = require("../../config/db/connection");
+const moment = require("moment");
+const { invtDB, invtOakterDB } = require("../../config/db/connection");
 
-// WAR calculation component ki saari transactions se hoti hai,
-// opening stock/value 0 se start (New Logic without Opening).
-const INR_CURRENCY = 364907247; //INR
+// invtDB       -> C25 (Oakter)
+// invtOakterDB -> Alwar (B36)
+
+const INR_CURRENCY = 364907247; // INR
+
+const CUTOFF_DATE = "2026-07-13 21:45:00"; // cutoff 13 July 2026 09:45 PM
+exports.CUTOFF_DATE = CUTOFF_DATE;
+
+const PRE_CUTOFF_START = "2025-04-01 00:00:00";
+
+function formatDateForSQL(dt) {
+  if (!dt) return null;
+  if (typeof dt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dt.trim())) {
+    return `${dt.trim()} 23:59:59`;
+  }
+  const m = moment(dt, [
+    moment.ISO_8601,
+    "YYYY-MM-DD HH:mm:ss",
+    "YYYY-MM-DD",
+    "DD-MM-YYYY HH:mm:ss",
+    "DD-MM-YYYY",
+  ]);
+  return m.isValid() ? m.format("YYYY-MM-DD HH:mm:ss") : null;
+}
+
+/**
+ * Resolve component_key in Alwar DB (invtOakterDB):
+ * 1. Direct component_key match.
+ * 2. Fallback match by c_part_no if C25 and Alwar have different keys.
+ */
+async function resolveAlwarComponentKey(componentKey) {
+  const directMatch = await invtOakterDB.query(
+    `SELECT component_key
+       FROM components
+      WHERE component_key = :componentKey
+      LIMIT 1`,
+    {
+      replacements: { componentKey },
+      type: invtOakterDB.QueryTypes.SELECT,
+    },
+  );
+  if (directMatch.length > 0) {
+    return directMatch[0].component_key;
+  }
+
+  const c25Comp = await invtDB.query(
+    `SELECT c_part_no
+       FROM components
+      WHERE component_key = :componentKey
+      LIMIT 1`,
+    {
+      replacements: { componentKey },
+      type: invtDB.QueryTypes.SELECT,
+    },
+  );
+  if (!c25Comp.length || !c25Comp[0].c_part_no) {
+    return componentKey;
+  }
+
+  const alwarComp = await invtOakterDB.query(
+    `SELECT component_key
+       FROM components
+      WHERE c_part_no = :partNo
+      LIMIT 1`,
+    {
+      replacements: { partNo: c25Comp[0].c_part_no },
+      type: invtOakterDB.QueryTypes.SELECT,
+    },
+  );
+  return alwarComp.length > 0 ? alwarComp[0].component_key : componentKey;
+}
 
 /**
  * Rate calculate karo:
@@ -78,68 +147,21 @@ function isOutwardTxn(txn) {
   );
 }
 
-/**
- * Component ki saari valid transactions (date/ID order me).
- * @param {string} componentKey
- * @param {string} extraCondition - extra WHERE clause (date filter)
- * @param {object} extraReplacements
- * @param {object} db - sequelize connection (default invtDB)
- */
-async function fetchTransactions(componentKey, extraCondition = "", extraReplacements = {}, db = invtDB, transaction = null) {
-  return db.query(
-    `SELECT
-              rm_location.ID,
-              rm_location.trans_type,
-              rm_location.in_module,
-              rm_location.vendor_type,
-              rm_location.trans_mode,
-              rm_location.currency_type,
-              rm_location.exchange_rate,
-              rm_location.custom_duty,
-              rm_location.freight_charge,
-              lm_in.loc_storable,
-              rm_location.qty,
-              rm_location.in_po_rate,
-              rm_location.final_rate,
-              rm_location.insert_date
-          FROM rm_location
-          LEFT JOIN location_main AS lm_in ON lm_in.location_key = rm_location.loc_in
-          WHERE rm_location.components_id = :componentKey
-            AND rm_location.trans_type NOT IN ('CANCELLED', 'REJECTION', 'MIN_PENDING', 'REVERSE')
-            ${extraCondition}
-          ORDER BY rm_location.insert_date ASC, rm_location.ID ASC`,
-    {
-      replacements: { componentKey, ...extraReplacements },
-      type: db.QueryTypes.SELECT,
-      ...(transaction ? { transaction } : {}),
-    },
-  );
-}
-
-/**
- * Refurb (RFP) component — FG/SFG rate me count nahi hota.
- * Pehchaan: components.c_new_part_no me "RFP" ho.
- */
 function isRFPComponent(newPartNo) {
-  return typeof newPartNo === "string" && newPartNo.toUpperCase().includes("RFP");
+  return (
+    typeof newPartNo === "string" && newPartNo.toUpperCase().includes("RFP")
+  );
 }
 exports.isRFPComponent = isRFPComponent;
 
 /**
- * WAR engine — New Logic without Opening.
- * Opening qty/value/rate = 0, phir har txn:
- *  IN  : WAR = (Last Closing Value + Inward Value) / (Last Closing Qty + Inward Qty)
- *  OUT : current WAR par issue — qty/value ghatte hain, WAR same rehta hai
- *  else: NO CHANGE
- * Stock 0 hone par value reset, last WAR yaad rehta hai.
- *
- * @param {object[]} transactions
- * @returns {{ rate: number, qty: number }}
+ * WAR engine.
+ * Supports optional opening { qty, value, rate } for Alwar preCutoffWAR.
  */
-function runWAR(transactions) {
-  let runningQty = 0;
-  let runningValue = 0;
-  let lastWVR = 0;
+function runWAR(transactions, opening = null) {
+  let runningQty = opening ? parseFloat(opening.qty) || 0 : 0;
+  let runningValue = opening ? parseFloat(opening.value) || 0 : 0;
+  let lastWVR = opening ? parseFloat(opening.rate) || 0 : 0;
 
   for (const txn of transactions) {
     const qty = parseFloat(txn.qty) || 0;
@@ -148,7 +170,6 @@ function runWAR(transactions) {
       runningValue = runningValue + qty * calculateRate(txn);
       runningQty = runningQty + qty;
     } else if (isOutwardTxn(txn)) {
-      // out par current WAR par hi issue hota hai
       const currentWVR = runningQty > 0 ? runningValue / runningQty : lastWVR;
       runningValue = Math.max(0, runningValue - qty * currentWVR);
       runningQty = Math.max(0, runningQty - qty);
@@ -167,17 +188,255 @@ function runWAR(transactions) {
   };
 }
 
+async function preCutoffWAR(componentKey, date, currentID) {
+  const upTo = !date || date > CUTOFF_DATE ? CUTOFF_DATE : date;
+  const idCondition =
+    currentID == null
+      ? "rm_location.insert_date <= :date"
+      : `(rm_location.insert_date < :date
+          OR (rm_location.insert_date = :date AND rm_location.ID <= :currentID))`;
+
+  const [transactions, openRows] = await Promise.all([
+    invtOakterDB.query(
+      `SELECT rm_location.ID, rm_location.trans_type, rm_location.in_module,
+              rm_location.vendor_type, rm_location.trans_mode,
+              rm_location.currency_type, rm_location.exchange_rate,
+              rm_location.custom_duty, rm_location.freight_charge,
+              lm_in.loc_storable, rm_location.qty, rm_location.in_po_rate,
+              rm_location.final_rate, rm_location.insert_date
+         FROM rm_location
+         LEFT JOIN location_main AS lm_in ON lm_in.location_key = rm_location.loc_in
+        WHERE rm_location.components_id = :componentKey
+          AND rm_location.insert_date >= :startDate
+          AND rm_location.trans_type NOT IN ('CANCELLED', 'REJECTION', 'MIN_PENDING', 'REVERSE')
+          AND ${idCondition}
+        ORDER BY rm_location.insert_date ASC, rm_location.ID ASC`,
+      {
+        replacements: {
+          componentKey,
+          startDate: PRE_CUTOFF_START,
+          date: upTo,
+          currentID,
+        },
+        type: invtOakterDB.QueryTypes.SELECT,
+      },
+    ),
+    invtOakterDB.query(
+      `SELECT average_rate, closing_qty FROM tbl_average_rate
+        WHERE component_key = :componentKey LIMIT 1`,
+      {
+        replacements: { componentKey },
+        type: invtOakterDB.QueryTypes.SELECT,
+      },
+    ),
+  ]);
+
+  const openQty = openRows.length ? parseFloat(openRows[0].closing_qty) || 0 : 0;
+  const openRate = openRows.length ? parseFloat(openRows[0].average_rate) || 0 : 0;
+
+  const war = runWAR(transactions, {
+    qty: openQty,
+    value: openQty * openRate,
+    rate: openRate,
+  });
+
+  return war.rate;
+}
+
+async function getOpeningBalance(componentKey) {
+  const avgRows = await invtOakterDB.query(
+    `SELECT last_rate, closing_stock, closing_stock_value
+       FROM tbl_average_rate_2026
+      WHERE component_key = :componentKey
+      LIMIT 1`,
+    {
+      replacements: { componentKey },
+      type: invtOakterDB.QueryTypes.SELECT,
+    },
+  );
+
+  let qty = 0;
+  let value = 0;
+  let rate = 0;
+
+  if (avgRows.length > 0) {
+    qty = parseFloat(avgRows[0].closing_stock) || 0;
+    value = parseFloat(avgRows[0].closing_stock_value) || 0;
+    rate = parseFloat(avgRows[0].last_rate) || 0;
+  }
+
+  if (rate <= 0) {
+    rate = await preCutoffWAR(componentKey, CUTOFF_DATE, null);
+  }
+
+  if (rate <= 0) {
+    const lastInward = await invtOakterDB.query(
+      `SELECT in_po_rate, final_rate, exchange_rate, currency_type,
+              custom_duty, freight_charge, qty
+         FROM rm_location
+        WHERE components_id = :componentKey
+          AND trans_type = 'INWARD'
+          AND vendor_type IN ('v01', 'j01')
+          AND in_module NOT IN ('IN-WO', 'IN-FGRETURN')
+          AND insert_date <= :cutoffDate
+          AND (in_po_rate > 0 OR final_rate > 0)
+        ORDER BY insert_date DESC, ID DESC
+        LIMIT 1`,
+      {
+        replacements: { componentKey, cutoffDate: CUTOFF_DATE },
+        type: invtOakterDB.QueryTypes.SELECT,
+      },
+    );
+    if (lastInward.length > 0) {
+      rate = calculateRate(lastInward[0]);
+    }
+  }
+
+  if (qty > 0 && value <= 0 && rate > 0) {
+    value = qty * rate;
+  }
+
+  return { qty, value, rate };
+}
+
 /**
- * Component ka WAR — RM WAR ka EK HI function.
- * @param {string} componentKey
- * @param {string|Date|null} date - Optional — us date/time tak.
- *        Sirf "YYYY-MM-DD" diya to us din ke end (23:59:59) tak.
- * @param {number|null} currentID - Optional — date wale exact time par
- *        sirf is rm_location.ID tak (us row ko include karke)
- * @param {boolean} withStock - true → { rate, qty } (running stock qty bhi)
- * @param {object} db - Optional — branch DB (TallySync GST wise), default invtDB
- * @param {object} transaction - Optional — sequelize transaction (uncommitted rows dekhne ke liye)
- * @returns {Promise<number|{ rate: number, qty: number }>}
+ * Alwar (B36) WAR — runs on invtOakterDB WITH cutoff & opening balance.
+ */
+async function calculateBranchAlwar(componentKey, date = null) {
+  try {
+    const alwarComponentKey = await resolveAlwarComponentKey(componentKey);
+    const formattedDate = formatDateForSQL(date);
+    const cutoffMoment = moment(CUTOFF_DATE, "YYYY-MM-DD HH:mm:ss");
+
+    if (formattedDate && moment(formattedDate).isSameOrBefore(cutoffMoment)) {
+      const preRate = await preCutoffWAR(alwarComponentKey, formattedDate, null);
+      return parseFloat((preRate || 0).toFixed(10));
+    }
+
+    const dateCondition = formattedDate
+      ? `AND rm_location.insert_date <= :date`
+      : ``;
+
+    const transactions = await invtOakterDB.query(
+      `SELECT
+          rm_location.ID,
+          rm_location.trans_type,
+          rm_location.in_module,
+          rm_location.vendor_type,
+          rm_location.trans_mode,
+          rm_location.currency_type,
+          rm_location.exchange_rate,
+          rm_location.custom_duty,
+          rm_location.freight_charge,
+          lm_in.loc_storable,
+          rm_location.qty,
+          rm_location.in_po_rate,
+          rm_location.final_rate,
+          rm_location.insert_date
+        FROM rm_location
+        LEFT JOIN location_main AS lm_in
+               ON lm_in.location_key = rm_location.loc_in
+        WHERE rm_location.components_id = :componentKey
+          AND rm_location.trans_type NOT IN ('CANCELLED', 'REJECTION', 'MIN_PENDING', 'REVERSE')
+          ${dateCondition}
+        ORDER BY rm_location.insert_date ASC, rm_location.ID ASC`,
+      {
+        replacements: {
+          componentKey: alwarComponentKey,
+          ...(formattedDate && { date: formattedDate }),
+        },
+        type: invtOakterDB.QueryTypes.SELECT,
+      },
+    );
+
+    const hasPostCutoffTxn = transactions.some((txn) =>
+      moment(txn.insert_date).isAfter(cutoffMoment),
+    );
+
+    const opening = await getOpeningBalance(alwarComponentKey);
+
+    if (!hasPostCutoffTxn) {
+      const openingRate = parseFloat(opening.rate) || 0;
+      return parseFloat(openingRate.toFixed(10));
+    }
+
+    let runningQty = parseFloat(opening.qty) || 0;
+    let runningValue = parseFloat(opening.value) || 0;
+    let lastWVR = parseFloat(opening.rate) || 0;
+
+    for (const txn of transactions) {
+      if (moment(txn.insert_date).isSameOrBefore(cutoffMoment)) {
+        continue;
+      }
+
+      const qty = parseFloat(txn.qty) || 0;
+      const rate = parseFloat(calculateRate(txn)) || 0;
+
+      if (isInwardTxn(txn)) {
+        runningValue = runningValue + qty * rate;
+        runningQty = runningQty + qty;
+      } else if (isOutwardTxn(txn)) {
+        const currentWVR = runningQty > 0 ? runningValue / runningQty : lastWVR;
+        runningValue = Math.max(0, runningValue - qty * currentWVR);
+        runningQty = Math.max(0, runningQty - qty);
+      }
+
+      if (runningQty > 0) {
+        lastWVR = runningValue / runningQty;
+      } else {
+        runningValue = 0;
+      }
+    }
+
+    const finalWVR = runningQty > 0 ? runningValue / runningQty : lastWVR;
+    return parseFloat((finalWVR || 0).toFixed(10));
+  } catch (error) {
+    console.error("Error calculating Alwar WVR:", error);
+    throw error;
+  }
+}
+exports.calculateBranchAlwar = calculateBranchAlwar;
+
+async function fetchTransactions(
+  componentKey,
+  extraCondition = "",
+  extraReplacements = {},
+  db = invtDB,
+  transaction = null,
+) {
+  return db.query(
+    `SELECT
+        rm_location.ID,
+        rm_location.trans_type,
+        rm_location.in_module,
+        rm_location.vendor_type,
+        rm_location.trans_mode,
+        rm_location.currency_type,
+        rm_location.exchange_rate,
+        rm_location.custom_duty,
+        rm_location.freight_charge,
+        lm_in.loc_storable,
+        rm_location.qty,
+        rm_location.in_po_rate,
+        rm_location.final_rate,
+        rm_location.insert_date
+      FROM rm_location
+      LEFT JOIN location_main AS lm_in ON lm_in.location_key = rm_location.loc_in
+      WHERE rm_location.components_id = :componentKey
+        AND rm_location.trans_type NOT IN ('CANCELLED', 'REJECTION', 'MIN_PENDING', 'REVERSE')
+        ${extraCondition}
+      ORDER BY rm_location.insert_date ASC, rm_location.ID ASC`,
+    {
+      replacements: { componentKey, ...extraReplacements },
+      type: db.QueryTypes.SELECT,
+      ...(transaction ? { transaction } : {}),
+    },
+  );
+}
+
+/**
+ * C25 Component WAR (NO cutoff).
+ * Checks Alwar (invtOakterDB, with cutoff) ONLY when C25 rate is 0.
  */
 exports.newWeightedAverageRate = async function (
   componentKey,
@@ -186,24 +445,41 @@ exports.newWeightedAverageRate = async function (
   withStock = false,
   db = invtDB,
   transaction = null,
+  allowAlwarFallback = true,
 ) {
   try {
-    if (typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
-      date = `${date} 23:59:59`;
-    }
+    const formattedDate = formatDateForSQL(date);
 
     let condition = ``;
-    if (date && currentID) {
+    if (formattedDate && currentID) {
       condition = `AND (
               rm_location.insert_date < :date
               OR (rm_location.insert_date = :date AND rm_location.ID <= :currentID)
             )`;
-    } else if (date) {
+    } else if (formattedDate) {
       condition = `AND rm_location.insert_date <= :date`;
     }
 
-    const transactions = await fetchTransactions(componentKey, condition, { date, currentID }, db, transaction);
+    const transactions = await fetchTransactions(
+      componentKey,
+      condition,
+      {
+        ...(formattedDate && { date: formattedDate }),
+        ...(currentID && { currentID }),
+      },
+      db,
+      transaction,
+    );
+
     const result = runWAR(transactions);
+
+    if (result.rate === 0 && allowAlwarFallback) {
+      const alwarRate = await calculateBranchAlwar(componentKey, formattedDate);
+      if (alwarRate > 0) {
+        result.rate = alwarRate;
+      }
+    }
+
     return withStock ? result : result.rate;
   } catch (error) {
     console.error("Error calculating WVR:", error);
