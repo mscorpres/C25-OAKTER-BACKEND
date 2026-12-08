@@ -31,6 +31,96 @@ router.post("/fgin_locations", [auth.isAuthorized], async (req, res) => {
   }
 });
 
+
+
+router.get("/fetchProductData4FG", [auth.isAuthorized], async (req, res) => {
+  const { key, type } = req.query;
+
+  if (!key || !type) {
+    return res.json({
+      success: false,
+      message: "Missing required query parameters",
+      status: "error",
+    });
+  }
+
+  try {
+    let sql = `
+      SELECT
+        products.p_hsncode,
+        products.p_gst_rate_tax,
+        units.units_name,
+        bom_recipe.subject_name,
+        bom_recipe.subject_id
+      FROM products
+      LEFT JOIN units
+        ON products.p_uom = units.units_id
+    `;
+
+    // Join BOM only when type is not v01
+    if (type !== "v01") {
+      sql += `
+        LEFT JOIN bom_recipe
+          ON bom_recipe.bom_product_sku = products.p_sku
+          AND bom_recipe.bom_status = 'ENABLE'
+      `;
+    } else {
+      sql += `
+        LEFT JOIN bom_recipe ON 1 = 0
+      `;
+    }
+
+    sql += `
+      WHERE products.product_key = :key
+    `;
+
+    const stmt = await invtDB.query(sql, {
+      replacements: { key },
+      type: invtDB.QueryTypes.SELECT,
+    });
+
+    if (stmt.length > 0) {
+      const bom = stmt
+        .filter((r) => r.subject_id !== null)
+        .map((r) => ({
+          name: r.subject_name,
+          key: r.subject_id,
+        }));
+
+      const final = {
+        unit: stmt[0].units_name?.toUpperCase() || "",
+        hsn: stmt[0].p_hsncode,
+        gstRate: stmt[0].p_gst_rate_tax,
+        rate: "",
+        bom,
+      };
+
+      return res.json({
+        success: true,
+        status: "success",
+        data: final,
+      });
+    }
+
+    return res.json({
+      success: false,
+      status: "error",
+      message: "Product not found",
+    });
+
+  } catch (err) {
+    console.error("fetchProductData4Table error:", err);
+
+    return res.status(500).json({
+      success: false,
+      status: "error",
+      message: "Internal server error",
+    });
+  }
+});
+
+
+
 // MIN FG/SFG INWARD
 // router.post("/savefginward", [auth.isAuthorized, auth.checkDuplicacy_db], async (req, res) => {
 //   let validation = new Validator(req.body, {
