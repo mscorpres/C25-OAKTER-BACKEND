@@ -210,10 +210,8 @@ router.post("/fetchStatus4PO", [auth.isAuthorized], async (req, res) => {
 });
 
 //CREATE PURCHASE ORDER
-router.post(
-  "/createPO",
-  [auth.isAuthorized, poPermission.checkPOPermission("create")],
-  async (req, res) => {
+// Named so the PR-quotation approval can create the PR with the same logic
+const createPOHandler = async (req, res) => {
     const validation = new Validator(req.body, {
       pocreatetype: "required",
       vendorname: "required",
@@ -909,8 +907,13 @@ Click here to view or approve the PO
       })
       return helper.errorResponse(res, err);
     }
-  }
+  };
+router.post(
+  "/createPO",
+  [auth.isAuthorized, poPermission.checkPOPermission("create")],
+  createPOHandler
 );
+router.createPOHandler = createPOHandler;
 
 //VIEW ALL COMPONENTS IN PURCHASE ORDER
 router.post("/fetchComponentList4PO", [auth.isAuthorized], async (req, res) => {

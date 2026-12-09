@@ -58,6 +58,7 @@ module.exports = function (app) {
   app.use("/minPrint", require("./INVENTORY/printing/boxLableQr"));
   app.use("/minBoxLablePrint", require("./INVENTORY/printing/boxLablePrint"));
   app.use("/purchaseOrder", require("./INVENTORY/purchaseOrder/po"));
+  app.use("/purchaseOrder", require("./INVENTORY/purchaseOrder/poQuotation"));
   app.use("/purchaseOthers", require("./INVENTORY/purchaseOrder/poOthers"));
   app.use("/transaction", require("./INVENTORY/store/transaction"));
   app.use("/qc", require("./INVENTORY/production/qc/qc"));
