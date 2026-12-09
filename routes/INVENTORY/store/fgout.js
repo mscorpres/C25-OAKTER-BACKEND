@@ -384,6 +384,14 @@ router.post("/fetchFgOutRpt", [auth.isAuthorized], async (req, res) => {
           type: invtDB.QueryTypes.SELECT,
         }
       );
+
+    const fgTypeMap = {
+      SL001: "SALES",
+      OT001: "OTHER",
+      REPL: "REPLACEMENT",
+      DEBT01: "DEBIT",
+    };
+
       if (stmt1.length > 0) {
         stmt1.map((item1) => {
           final.push({
@@ -392,7 +400,7 @@ router.post("/fetchFgOutRpt", [auth.isAuthorized], async (req, res) => {
             sku: item1.p_sku,
             name: item1.p_name,
             approveqty: item1.fgout_approve_out_qty,
-            fg_type: item1.fg_out_type === "SL001" ? "SALES" : item1.fg_out_type === "OT001" ? "OTHER" : item1.fg_out_type === "REPL" ? "REPLACEMENT" : item1.fg_out_type,
+            fg_type: fgTypeMap[item1.fg_out_type] || "OTHER",
           });
         });
         return res.json({ status: "success", success: true, message: "", data: final });
