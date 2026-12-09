@@ -3552,6 +3552,8 @@ router.post("/allProjects", [auth.isAuthorized], async (req, res) => {
         pm.project_status, 
         pm.project_description, 
         pm.project_costcenter,
+        pm.bomsubjectid,
+        pm.projectQty,
         cc.cost_center_name,
         pm.insert_date 
       FROM project_master pm
@@ -3561,15 +3563,50 @@ router.post("/allProjects", [auth.isAuthorized], async (req, res) => {
       { type: invtDB.QueryTypes.SELECT }
     );
 
+    const bomTypeLabel = (t) =>
+      t === "default" ? "FG" : t === "semi" ? "SFG" : t ? String(t) : "—";
+    const splitBomIds = (csv) =>
+      String(csv || "")
+        .split(",")
+        .map((x) => x.trim())
+        .filter((x) => x && x !== "--");
+    const allBomIds = [...new Set(stmt.flatMap((r) => splitBomIds(r.bomsubjectid)))];
+    const bomMetaById = new Map();
+    if (allBomIds.length > 0) {
+      const bomRows = await invtDB.query(
+        "SELECT subject_id, subject_name, bom_recipe_type, bom_product_sku FROM bom_recipe WHERE subject_id IN (:ids)",
+        { replacements: { ids: allBomIds }, type: invtDB.QueryTypes.SELECT }
+      );
+      bomRows.forEach((b) => bomMetaById.set(String(b.subject_id), b));
+    }
+
     if (stmt.length > 0) {
       data = [];
       for (let i = 0; i < stmt.length; i++) {
+        const bomSubject = splitBomIds(stmt[i].bomsubjectid).map((id) => {
+          const meta = bomMetaById.get(String(id));
+          const label = bomTypeLabel(meta?.bom_recipe_type);
+          const suffix = meta?.bom_product_sku ? ` (${meta.bom_product_sku})` : "";
+          return {
+            subject_id: id,
+            subject_name: meta ? meta.subject_name : null,
+            bom_recipe_type: meta ? meta.bom_recipe_type : null,
+            bom_type_label: meta ? label : null,
+            display_text: meta
+              ? `[${label}] ${meta.subject_name || id}${suffix}`
+              : `[?] ${id}`,
+          };
+        });
         data.push({
           project: stmt[i].project_name,
+          qty: stmt[i].projectQty,
           status: stmt[i].project_status,
           description: stmt[i].project_description,
-          // costcenter: stmt[i].project_costcenter,
-          costcenter: stmt[i].cost_center_name || "N/A",
+          bomSubject,
+          costcenter: {
+            cost_center_key: stmt[i].project_costcenter,
+            cost_center_name: stmt[i].cost_center_name || "N/A",
+          },
           insert_dt: moment(stmt[i].insert_date, "YYYY-MM-DD HH:mm:ss").format(
             "DD-MM-YYYY HH:mm:ss"
           ),
@@ -3609,22 +3646,42 @@ router.put("/update/project", [auth.isAuthorized], async (req, res) => {
     });
   }
 
+  let t1, t2;
   try {
-    let stmt = await invtDB.query(
-      "UPDATE `project_master` SET `project_name` = :project, `project_description` = :description, `project_costcenter` = :costcenter, `projectQty` = :qty, bomsubjectid = :bomSubject, update_by = :update_by, update_dt = :update_dt WHERE `project_name` = :project",
-      {
-        replacements: {
-          project: req.body.project,
-          description: req.body.description,
-          costcenter: req.body.costcenter ? req.body.costcenter : null,
-          qty: req.body.qty,
-          bomSubject: req.body.bomSubject,
-          update_by: req.logedINUser,
-          update_dt: moment(new Date()).format("YYYY-MM-DD HH:mm:ss"),
-        },
-        type: invtDB.QueryTypes.UPDATE,
-      }
+    const { bomCsv, error: bomError } = await helper.normalizeProjectBoms(
+      req.body.bomSubject,
+      invtDB
     );
+    if (bomError) {
+      return res.json({ success: false, status: "error", message: bomError });
+    }
+
+    const updateSQL =
+      "UPDATE `project_master` SET `project_name` = :project, `project_description` = :description, `project_costcenter` = :costcenter, `projectQty` = :qty, bomsubjectid = :bomSubject, update_by = :update_by, update_dt = :update_dt WHERE `project_name` = :project";
+    const replacements = {
+      project: req.body.project,
+      description: req.body.description,
+      costcenter: req.body.costcenter ? req.body.costcenter : null,
+      qty: req.body.qty,
+      bomSubject: bomCsv,
+      update_by: req.logedINUser,
+      update_dt: moment(new Date()).format("YYYY-MM-DD HH:mm:ss"),
+    };
+    t1 = await invtDB.transaction();
+    t2 = await invtOakterDB.transaction();
+    const [stmt] = await Promise.all([
+      invtDB.query(updateSQL, {
+        replacements,
+        type: invtDB.QueryTypes.UPDATE,
+        transaction: t1,
+      }),
+      invtOakterDB.query(updateSQL, {
+        replacements,
+        type: invtOakterDB.QueryTypes.UPDATE,
+        transaction: t2,
+      }),
+    ]);
+    await Promise.all([t1.commit(), t2.commit()]);
     if (stmt.length == 0) {
       return res.json({
         success: false,
@@ -3638,7 +3695,8 @@ router.put("/update/project", [auth.isAuthorized], async (req, res) => {
       message: "project name updated successfully",
     });
   } catch (err) {
-    t1.rollback();
+    if (t1 && !t1.finished) await t1.rollback();
+    if (t2 && !t2.finished) await t2.rollback();
     return helper.errorResponse(res, err);
   }
 });

@@ -1800,6 +1800,7 @@ router.post("/projectSave", [auth.isAuthorized], async (req, res) => {
       project_id: "required",
     });
     if (validation.fails()) {
+      await Promise.all([t1.rollback(), t2.rollback()]);
       return res.json({
         message: validation.errors.errors[0],
         status: "error",
@@ -1830,17 +1831,29 @@ router.post("/projectSave", [auth.isAuthorized], async (req, res) => {
       });
     }
 
+    const { bomCsv, error: bomError } = await helper.normalizeProjectBoms(
+      req.body.bom,
+      invtDB
+    );
+    if (bomError) {
+      await Promise.all([t1.rollback(), t2.rollback()]);
+      return res.json({ message: bomError, status: "error", success: false });
+    }
+
     const insertPayload = {
       project_name: project_id,
       project_description: project_name,
+      costcenter: req.body.costcenter ? req.body.costcenter : null,
+      qty: req.body.qty ? req.body.qty : 0,
+      bom: bomCsv,
       insert_date: helper.getCurrentDate(),
       insert_time: helper.getCurrentTime(),
       insert_by: req.logedINUser,
     };
 
     const insertSQL = `
-      INSERT INTO project_master (project_name, project_description, insert_date, insert_time, insert_by)
-      VALUES (:project_name, :project_description, :insert_date, :insert_time, :insert_by)
+      INSERT INTO project_master (project_name, project_description, project_costcenter, projectQty, bomsubjectid, insert_date, insert_time, insert_by)
+      VALUES (:project_name, :project_description, :costcenter, :qty, :bom, :insert_date, :insert_time, :insert_by)
     `;
 
     // Insert into both DBs

@@ -128,6 +128,39 @@ router.post("/costCenter", [auth.isAuthorized], async (req, res) => {
   }
 });
 
+// PPR LIST FOR A PROJECT (Create PR > PPR dropdown)
+router.post("/pprList", [auth.isAuthorized], async (req, res) => {
+  const searchValue = req.body.searchValue ?? req.body.project_name;
+  if (!searchValue || String(searchValue).trim() === "") {
+    return res.json({
+      success: false,
+      status: "error",
+      message: "searchValue OR project_name is required",
+    });
+  }
+  try {
+    const rows = await invtDB.query(
+      "SELECT DISTINCT `prod_transaction` FROM `mfg_production_1` WHERE `prod_project` = :project AND `prod_branch` = :branch ORDER BY `ID` DESC",
+      {
+        replacements: { project: searchValue, branch: req.branch },
+        type: invtDB.QueryTypes.SELECT,
+      }
+    );
+    const seen = new Set();
+    const data = rows
+      .map((r) => String(r.prod_transaction || "").trim())
+      .filter((txn) => txn !== "" && !seen.has(txn) && seen.add(txn))
+      .map((txn) => ({ id: txn, text: txn }));
+    return res.json({
+      success: true,
+      status: "success",
+      data: data.length ? data : [{ id: "0", text: "None" }],
+    });
+  } catch (err) {
+    return helper.errorResponse(res, err);
+  }
+});
+
 router.post("/fetchStatus4PO", [auth.isAuthorized], async (req, res) => {
   const validation = new Validator(req.body, {
     purchaseOrder: "required",
@@ -651,9 +684,10 @@ router.post(
         }
 
         let res1 = await invtDB.query(
-          "INSERT INTO `po_purchase_req` (`advance_payment`,`payment_terms_day`,`approval_status`,`status_remark`,`company_branch`,`po_currency`,`po_exchange`,`po_supplementary`,`po_billing_id`,`po_billing_addr`,`po_ship_id`,`po_ship_address`,`po_ship_type`,`po_ship_vendor_branch`,`terms_condition`,`quotation_detail`,`payment_terms`,`po_vendor_type`,`po_vendor_reg_id`,`po_project_name`,`po_comment`,`po_vendor_name`,`po_ven_add_id`,`po_vendor_address`,`po_part_no`,`po_order_qty`,`po_order_rate`,`po_duedate`,`po_remark`, `internal_remark`,`po_insert_date`,`po_insert_by`,`po_full_date`,`po_transaction`,`po_hsncode`,`po_gsttype`,`po_gstrate`,`po_cgst`,`po_sgst`,`po_igst`,`po_pending_qty`,`po_cost_center`, po_raise_by,statusforporequest,ship_partyname, ship_other_pan, ship_other_gstin,isVenMsme) VALUES (:advancepayment,:termsdays,:approveStatus,:status_remark,:branch,:currency,:exchange,:supplementary,:bill_id,:bill_addr,:shipaddressid,:shipaddress,:ship_type,:shipvendorbranch,:termscondition,:quoationdetail,:paymentterms,:vendortype,:vendorid,:project_name,:po_comment,:vendorname,:vendorbranch,:vendoraddress,:part,:qty,:rate,:duedate,:remark, :internal_remark,:insertdate,:by,:fulldate,:transactionid,:hsncode,:gsttype,:gstrate,:cgst,:sgst,:igst,:qty,:cost_center , :po_raise_by, :statusforporequest ,:ship_partyname,:ship_other_pan,:ship_other_gstin,:isVenMsme)",
+          "INSERT INTO `po_purchase_req` (`txn_session`,`advance_payment`,`payment_terms_day`,`approval_status`,`status_remark`,`company_branch`,`po_currency`,`po_exchange`,`po_supplementary`,`po_billing_id`,`po_billing_addr`,`po_ship_id`,`po_ship_address`,`po_ship_type`,`po_ship_vendor_branch`,`terms_condition`,`quotation_detail`,`payment_terms`,`po_vendor_type`,`po_vendor_reg_id`,`po_project_name`,`po_comment`,`po_vendor_name`,`po_ven_add_id`,`po_vendor_address`,`po_part_no`,`po_order_qty`,`po_order_rate`,`po_duedate`,`po_remark`, `internal_remark`,`po_insert_date`,`po_insert_by`,`po_full_date`,`po_transaction`,`po_hsncode`,`po_gsttype`,`po_gstrate`,`po_cgst`,`po_sgst`,`po_igst`,`po_pending_qty`,`po_cost_center`, po_raise_by,statusforporequest,ship_partyname, ship_other_pan, ship_other_gstin,isVenMsme) VALUES (:txn_session,:advancepayment,:termsdays,:approveStatus,:status_remark,:branch,:currency,:exchange,:supplementary,:bill_id,:bill_addr,:shipaddressid,:shipaddress,:ship_type,:shipvendorbranch,:termscondition,:quoationdetail,:paymentterms,:vendortype,:vendorid,:project_name,:po_comment,:vendorname,:vendorbranch,:vendoraddress,:part,:qty,:rate,:duedate,:remark, :internal_remark,:insertdate,:by,:fulldate,:transactionid,:hsncode,:gsttype,:gstrate,:cgst,:sgst,:igst,:qty,:cost_center , :po_raise_by, :statusforporequest ,:ship_partyname,:ship_other_pan,:ship_other_gstin,:isVenMsme)",
           {
             replacements: {
+              txn_session: helper.generateTxnSession(),
               advancepayment: req.body.advancePayment,
               termsdays:
                 req.body.paymenttermsday == "" ? 30 : req.body.paymenttermsday,
@@ -1598,7 +1632,7 @@ router.post("/fetchData4Update", [auth.isAuthorized], async (req, res) => {
           );
 
           if (projectBOMResult.length > 0) {
-            for (const project of projectBOMResult) {
+            for (const project of projectBOMResult.flatMap((p) => String(p.bomsubjectid || "").split(",").map((x) => x.trim()).filter((x) => x && x !== "--").map((bomId) => ({ ...p, bomsubjectid: bomId })))) {
               const bomQtyResult = await invtDB.query(
                 `SELECT bq.qty 
                  FROM bom_quantity bq
@@ -1629,6 +1663,8 @@ router.post("/fetchData4Update", [auth.isAuthorized], async (req, res) => {
              FROM po_purchase_req pr
              INNER JOIN project_master pm ON pr.po_project_name = pm.project_name
              WHERE pr.po_part_no = :component_code
+             AND pr.po_status = 'A'
+             AND pr.po_part_status = 'ACTIVE'
              AND pm.bomsubjectid IS NOT NULL 
              AND pm.bomsubjectid != '' 
              AND pm.bomsubjectid != '--'`,
@@ -2098,9 +2134,10 @@ router.post(
             //INSERT PO DETAILS
             // RECENT CHANGE: Added po_ship_type and po_ship_vendor_branch columns to INSERT
             let insertStmt = await invtDB.query(
-              "INSERT INTO `po_purchase_req` (`advance_payment`,`payment_terms_day`,`approval_status`,`status_remark`,`company_branch`,`po_vendor_name`,`po_comment`,`po_project_name`,`po_currency`,`po_exchange`,`po_vendor_type`,`po_vendor_reg_id`,`po_ven_add_id`,`po_vendor_address`,`po_billing_id`,`po_billing_addr`,`po_ship_id`,`po_ship_address`,`po_ship_type`,`po_ship_vendor_branch`,`po_part_no`,`po_order_qty`,`po_order_rate`,`po_duedate`,`po_hsncode`, `po_gsttype`, `po_gstrate`, `po_cgst`, `po_sgst`, `po_igst`,`po_remark`,`internal_remark`, `po_insert_date`,`po_insert_by`,`po_full_date`,`po_transaction`,`terms_condition`,`quotation_detail`,`payment_terms`,`po_pending_qty`,`po_cost_center`,isVenMsme) VALUES (:advance_payment, :termsday,:approveStatus,:status_remark,:branch,:vendorname,:po_comment,:project_name,:currency,:exchange,:vendortype,:vendorid,:vendorbranch,:vendoraddress,:bill_id,:billaddress,:ship_id,:shipaddress,:ship_type,:shipvendorbranch,:componentkey,:qty,:rate,:duedate,:hsncode,:gsttype,:gstrate,:cgst,:sgst,:igst,:remark, :internal_remark,:insertdate,:insertedby,:fulldate,:transactionid,:termsandcondition,:quotationterms,:paymentterms,:qty,:costcenter,:isVenMsme)",
+              "INSERT INTO `po_purchase_req` (`txn_session`,`advance_payment`,`payment_terms_day`,`approval_status`,`status_remark`,`company_branch`,`po_vendor_name`,`po_comment`,`po_project_name`,`po_currency`,`po_exchange`,`po_vendor_type`,`po_vendor_reg_id`,`po_ven_add_id`,`po_vendor_address`,`po_billing_id`,`po_billing_addr`,`po_ship_id`,`po_ship_address`,`po_ship_type`,`po_ship_vendor_branch`,`po_part_no`,`po_order_qty`,`po_order_rate`,`po_duedate`,`po_hsncode`, `po_gsttype`, `po_gstrate`, `po_cgst`, `po_sgst`, `po_igst`,`po_remark`,`internal_remark`, `po_insert_date`,`po_insert_by`,`po_full_date`,`po_transaction`,`terms_condition`,`quotation_detail`,`payment_terms`,`po_pending_qty`,`po_cost_center`,isVenMsme) VALUES (:txn_session,:advance_payment, :termsday,:approveStatus,:status_remark,:branch,:vendorname,:po_comment,:project_name,:currency,:exchange,:vendortype,:vendorid,:vendorbranch,:vendoraddress,:bill_id,:billaddress,:ship_id,:shipaddress,:ship_type,:shipvendorbranch,:componentkey,:qty,:rate,:duedate,:hsncode,:gsttype,:gstrate,:cgst,:sgst,:igst,:remark, :internal_remark,:insertdate,:insertedby,:fulldate,:transactionid,:termsandcondition,:quotationterms,:paymentterms,:qty,:costcenter,:isVenMsme)",
               {
                 replacements: {
+                  txn_session: helper.generateTxnSession(),
                   advance_payment: req.body.advancePayment,
                   termsday: req.body.termsday == "" ? 30 : req.body.termsday,
                   approveStatus: approveStatus,
@@ -2680,6 +2717,21 @@ router.post(
             }
           }
         }
+        await invtDB.query(
+          "INSERT INTO `po_status_log`(`po_id`, `min_no`, `po_log_status`, `insert_dt`, `insert_time`, `insert_by`) VALUES ( :poid, :minno, :status, :insert_dt, :insert_time, :insert_by )",
+          {
+            replacements: {
+              poid: req.body.poid,
+              minno: "--",
+              status: "UPDATED",
+              insert_dt: moment(new Date()).format("YYYY-MM-DD"),
+              insert_time: moment(new Date()).format("HH:mm:ss"),
+              insert_by: req.logedINUser,
+            },
+            type: invtDB.QueryTypes.INSERT,
+            transaction: t,
+          }
+        );
         await t.commit();
         return res.json({
           status: "success",
@@ -4204,7 +4256,7 @@ router.post(
       );
 
       if (projectBOMResult.length > 0) {
-        for (const project of projectBOMResult) {
+        for (const project of projectBOMResult.flatMap((p) => String(p.bomsubjectid || "").split(",").map((x) => x.trim()).filter((x) => x && x !== "--").map((bomId) => ({ ...p, bomsubjectid: bomId })))) {
           const bomQtyResult = await invtDB.query(
             `SELECT bq.qty 
              FROM bom_quantity bq
@@ -4237,6 +4289,8 @@ router.post(
          INNER JOIN project_master pm ON pr.po_project_name = pm.project_name
          WHERE pr.po_part_no = :component_code
          AND pm.project_name = :project_name
+         AND pr.po_status = 'A'
+         AND pr.po_part_status = 'ACTIVE'
          AND pm.bomsubjectid IS NOT NULL 
          AND pm.bomsubjectid != '' 
          AND pm.bomsubjectid != '--'`,
@@ -5514,9 +5568,9 @@ router.post(
         if (!["A", "R"].includes(comp.status)) {
           await t.rollback();
           return res.json({
-            code: 500,
+            success: false,
             status: "error",
-            message: { msg: "Status must be 'A' (Approve) or 'R' (Reject)" },
+            message: "Status must be 'A' (Approve) or 'R' (Reject)",
           });
         }
       }
@@ -5807,8 +5861,7 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
   try {
     if (!req.file || !req.file.path) {
       return res.status(400).json({
-        code: 400,
-        message: { msg: "No file uploaded. Please upload an Excel file." },
+        message: "No file uploaded. Please upload an Excel file.",
         status: "error",
         success: false,
       });
@@ -5839,7 +5892,6 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
     if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
       fs.unlinkSync(filePath);
       return res.status(400).json({
-        code: 400,
         message:"Excel file is empty or invalid. Please ensure the file contains at least one sheet.",
         status: "error",
         success: false,
@@ -5852,7 +5904,6 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
     if (!worksheet || !worksheet["!ref"]) {
       fs.unlinkSync(filePath);
       return res.status(400).json({
-        code: 400,
         message:"Excel sheet is empty. Please ensure the sheet contains data.",
         status: "error",
         success: false,
@@ -5871,7 +5922,6 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
     if (headers.length !== expectedColumns.length) {
       fs.unlinkSync(filePath);
       return res.status(400).json({
-        code: 400,
         message:`Excel column validation failed. Expected ${expectedColumns.length} columns but found ${headers.length} columns.`,
         status: "error",
         success: false,
@@ -5897,7 +5947,6 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
     if (mismatches.length > 0) {
       fs.unlinkSync(filePath);
       return res.status(400).json({
-        code: 400,
         message:"Excel column validation failed.",
         mismatches,
         status: "error",
@@ -5922,7 +5971,6 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
       if (!partCode) {
         fs.unlinkSync(filePath);
         return res.status(400).json({
-          code: 400,
           message:`Excel column validation failed\nPART_CODE is required at row number [${rowNumber}]`,
           status: "error",
           success: false,
@@ -5932,8 +5980,7 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
 
       if (!venderCode || !projectId) {
         return res.status(400).json({
-          code: 400,
-          message: { msg: "Vender code or Project id not found" },
+          message: "Vender code or Project id not found",
           status: "error",
           success: false,
         });
@@ -5949,7 +5996,6 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
       if (!partCodeData || partCodeData.length === 0) {
         fs.unlinkSync(filePath);
         return res.status(400).json({
-          code: 400,
           message:`Excel column validation failed\nPART_CODE '${partCode}' does not exist in the database at row number [${rowNumber}]`,
           status: "error",
           success: false,
@@ -6035,7 +6081,7 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
       console.log("pro --- ", projected_qty)
 
       if (projectBOMResult.length > 0) {
-        for (const project of projectBOMResult) {
+        for (const project of projectBOMResult.flatMap((p) => String(p.bomsubjectid || "").split(",").map((x) => x.trim()).filter((x) => x && x !== "--").map((bomId) => ({ ...p, bomsubjectid: bomId })))) {
           const bomQtyResult = await invtDB.query(
             `SELECT bq.qty 
              FROM bom_quantity bq
@@ -6068,6 +6114,8 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
          INNER JOIN project_master pm ON pr.po_project_name = pm.project_name
          WHERE pr.po_part_no = :component_code
          AND pm.project_name = :project_name
+         AND pr.po_status = 'A'
+         AND pr.po_part_status = 'ACTIVE'
          AND pm.bomsubjectid IS NOT NULL 
          AND pm.bomsubjectid != '' 
          AND pm.bomsubjectid != '--'`,
@@ -6115,7 +6163,6 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
       if (row[2] === null || row[2] === undefined || isNaN(qty) || qty <= 0) {
         fs.unlinkSync(filePath);
         return res.status(400).json({
-          code: 400,
           message:`Excel column validation failed\nQTY must be a non-zero positive number at row number [${rowNumber}]`,
           status: "error",
           success: false,
@@ -6128,7 +6175,6 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
       if (row[3] === null || row[3] === undefined || isNaN(rate) || rate < 0) {
         fs.unlinkSync(filePath);
         return res.status(400).json({
-          code: 400,
           message: `Excel column validation failed\nRATE must be a non-negative number at row number [${rowNumber}]`,
           status: "error",
           success: false,
@@ -6148,7 +6194,6 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
         if (![6, 8].includes(hsnStr.length) || isNaN(Number(hsn))) {
           fs.unlinkSync(filePath);
           return res.status(400).json({
-            code: 400,
             message: `Excel column validation failed\nHSN must be '--', a 6-digit, or an 8-digit number at row number [${rowNumber}]`,
             status: "error",
             success: false,
@@ -6170,7 +6215,6 @@ if (!isEmptyVal(dueDate)) {
   if (!dueDateRegex.test(dueDateStr)) {
     fs.unlinkSync(filePath);
     return res.status(400).json({
-      code: 400,
       message: `Excel column validation failed\nDUE_DATE must be in DD-MM-YYYY or DD/MM/YYYY format at row number [${rowNumber}]`,
       status: "error",
       success: false,
@@ -6199,7 +6243,6 @@ row[6] = dueDateStr;
     });
 
     return res.json({
-      code: 200,
       success: true,
       data: {
         headers: transformedHeaders,
@@ -6214,8 +6257,7 @@ row[6] = dueDateStr;
       fs.unlinkSync(req.file.path);
     }
     return res.status(500).json({
-      code: 500,
-      message: { msg: "Internal Error! If this persists, contact your system administrator." },
+      message: "Internal Error! If this persists, contact your system administrator.",
       error: error.message,
       status: "error",
       success: false,

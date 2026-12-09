@@ -7,6 +7,11 @@ class POPermissionManager {
     this.permissionsPath = path.join(__dirname, '../config/Permission.json');
     this.permissions = null;
     this.loadPermissions();
+    // Reload automatically when Permission.json is edited (no server restart needed)
+    fs.watchFile(this.permissionsPath, { interval: 2000 }, () => {
+      console.log('Permission.json changed, reloading PO permissions');
+      this.loadPermissions();
+    });
   }
 
   loadPermissions() {
@@ -80,7 +85,7 @@ class POPermissionManager {
     if (!userInfo) {
       return { 
         allowed: false, 
-        reason: 'User not found in any PO team. Please contact administrator.',
+        reason: `User (${userId}) not found in any PO team. Please contact administrator.`,
         userInfo: null 
       };
     }
@@ -266,9 +271,9 @@ const checkPOPermission = (action) => {
 
     if (!userId) {
       return res.json({
-        code: 401,
-        status: 'error',
-        message : {msg: 'User not authenticated' }
+        success: false,
+        status: "error",
+        message: "User not authenticated",
       });
     }
 
@@ -282,9 +287,9 @@ const checkPOPermission = (action) => {
 
       if (!result.allowed) {
         return res.json({
-          code: 403,
-          status: 'error',
-          message:{msg: result.reason} 
+          success: false,
+          status: "error",
+          message: result.reason,
         });
       }
 
@@ -295,10 +300,10 @@ const checkPOPermission = (action) => {
     } catch (error) {
       console.error('Error in checkPOPermission middleware:', error);
       return res.json({
-        code: 500,
-        status: 'error',
-        message: 'Error checking permissions',
-        error: error.message
+        success: false,
+        status: "error",
+        message: "Error checking permissions",
+        error: error.message,
       });
     }
   };

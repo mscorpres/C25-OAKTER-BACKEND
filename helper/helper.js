@@ -985,3 +985,31 @@ exports.generateTxnID = function (date = null, time = null, sku = null, randomNu
 
   return transactionId;
 };
+
+// Shared by projectSave / update/project: normalise FG+SFG BOM ids to a CSV and validate them.
+async function normalizeProjectBoms(val, db) {
+  const flat = Array.isArray(val) ? val.flat() : String(val ?? "").split(",");
+  const ids = Array.from(
+    new Set(
+      flat
+        .map((v) => (v === null || v === undefined ? "" : String(v).trim()))
+        .filter((v) => v && v !== "--")
+    )
+  );
+  if (ids.length > 2) return { error: "At most 2 BOMs allowed (FG and/or SFG)" };
+  if (ids.length > 0) {
+    const rows = await db.query(
+      "SELECT subject_id, bom_recipe_type FROM bom_recipe WHERE subject_id IN (:ids) AND bom_status = 'ENABLE'",
+      { replacements: { ids }, type: db.QueryTypes.SELECT }
+    );
+    if (rows.length !== ids.length) return { error: "Invalid or disabled BOM id(s)" };
+    if (ids.length === 2 && new Set(rows.map((r) => r.bom_recipe_type)).size === 1) {
+      return {
+        error:
+          "Cannot add two BOMs of the same type. Use one FG (default) and one SFG (semi), or only one BOM.",
+      };
+    }
+  }
+  return { bomCsv: ids.join(",") };
+}
+exports.normalizeProjectBoms = normalizeProjectBoms;
