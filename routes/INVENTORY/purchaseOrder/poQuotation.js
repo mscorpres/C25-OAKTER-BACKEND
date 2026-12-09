@@ -54,14 +54,6 @@ const getApproverEmails = () => {
   }
 };
 
-const getUserEmail = async (custId) => {
-  const rows = await invtDB.query(
-    "SELECT Email_ID FROM admin_login WHERE CustID = :custId LIMIT 1",
-    { replacements: { custId }, type: invtDB.QueryTypes.SELECT }
-  );
-  return String(rows[0]?.Email_ID || "").trim().toLowerCase();
-};
-
 const removeUploaded = (files) => {
   (files || []).forEach((f) => {
     try {
@@ -448,16 +440,32 @@ const runCreatePO = (fakeReq) =>
     );
   });
 
-const mailCreator = async (quotation, subject, lines) => {
-  const creatorMail = await getUserEmail(quotation.insert_by);
-  if (!creatorMail) return;
-  helper.sendMail(
-    creatorMail,
-    null,
-    subject,
-    `<div style="font-family:Arial,Helvetica,sans-serif;">Hi,<br><br>${lines.map(esc).join("<br>")}</div>`,
-    null
+// Status mail to the user who created the quotation
+const mailCreator = async (quotation, { subject, title, color, intro, details, closing }) => {
+  const rows = await invtDB.query(
+    "SELECT Email_ID, user_name FROM admin_login WHERE CustID = :id LIMIT 1",
+    { replacements: { id: quotation.insert_by }, type: invtDB.QueryTypes.SELECT }
   );
+  const to = String(rows[0]?.Email_ID || "").trim();
+  if (!to) return;
+  const td = "padding:8px 12px;border:1px solid #e8e8e8;font-size:13px;";
+  const html = `<div style="font-family:Arial,Helvetica,sans-serif;color:#262626;max-width:640px;">
+    <div style="background:${color};color:#fff;padding:14px 18px;border-radius:6px 6px 0 0;font-size:16px;font-weight:600;">${esc(title)}</div>
+    <div style="border:1px solid #e8e8e8;border-top:0;padding:18px;border-radius:0 0 6px 6px;">
+      <p style="margin:0 0 12px;">Dear ${esc(rows[0]?.user_name || "User")},</p>
+      <p style="margin:0 0 14px;line-height:1.5;">${intro}</p>
+      <table style="border-collapse:collapse;width:100%;margin-bottom:14px;">
+        ${details
+          .filter(([, v]) => v !== undefined && v !== null && v !== "")
+          .map(([k, v]) => `<tr><td style="${td}color:#8c8c8c;width:38%;">${esc(k)}</td><td style="${td}font-weight:600;">${esc(v)}</td></tr>`)
+          .join("")}
+      </table>
+      <p style="margin:0 0 14px;line-height:1.5;">${closing}</p>
+      <p style="margin:0;">Regards,<br>IMS Procurement</p>
+      <p style="margin:16px 0 0;font-size:11px;color:#8c8c8c;">This is a system generated mail. Please do not reply.</p>
+    </div>
+  </div>`;
+  helper.sendMail(to, null, subject, html, null);
 };
 
 // STEP 1 APPROVE: create the normal PR for the chosen vendor
@@ -522,11 +530,22 @@ const approveQuotation = async (data, vendorId, remark, approver) => {
     }
   );
 
-  mailCreator(quotation, `PR quotation ${quotation.quotation_id} approved - PR ${poId}`, [
-    `Your quotation ${quotation.quotation_id} was approved with vendor ${vendor.vendor_name || vendor.vendor_code}.`,
-    `PR ${poId} has been created and is now in Requested PR for normal approval.`,
-    `Remark: ${remark || "--"}`,
-  ]);
+  mailCreator(quotation, {
+    subject: `Quotation approved: ${quotation.quotation_id} | PR ${poId} created`,
+    title: "Quotation Final Approval Received",
+    color: "#04b0a8",
+    intro: `We are pleased to inform you that your quotation <b>${esc(quotation.quotation_id)}</b> has received final approval. The vendor below has been selected and a Purchase Request has been created at the approved rates.`,
+    details: [
+      ["Quotation", quotation.quotation_id],
+      ["PR number", poId],
+      ["Approved vendor", `${vendor.vendor_name || ""} (${vendor.vendor_code})`],
+      ["Approved value (before tax)", `Rs. ${money(vendor.total_value)}`],
+      ["Project", quotation.project_name],
+      ["Approved on", moment().format("DD-MM-YYYY hh:mm A")],
+      ["Approver remark", remark || "--"],
+    ],
+    closing: `Please proceed with the further action. PR <b>${esc(poId)}</b> is now available under <b>Procurement &gt; Requested PR</b> for the regular PR approval.`,
+  });
 
   return {
     ok: true,
@@ -549,10 +568,19 @@ const rejectQuotation = async (data, remark, approver) => {
     }
   );
   if (!upd || !upd.affectedRows) return { ok: false, message: "This quotation is no longer pending." };
-  mailCreator(quotation, `PR quotation ${quotation.quotation_id} rejected`, [
-    `Your quotation ${quotation.quotation_id} was rejected.`,
-    `Remark: ${remark}`,
-  ]);
+  mailCreator(quotation, {
+    subject: `Quotation rejected: ${quotation.quotation_id}`,
+    title: "Quotation Not Approved",
+    color: "#cf1322",
+    intro: `Your quotation <b>${esc(quotation.quotation_id)}</b> has not been approved by the approver.`,
+    details: [
+      ["Quotation", quotation.quotation_id],
+      ["Project", quotation.project_name],
+      ["Rejected on", moment().format("DD-MM-YYYY hh:mm A")],
+      ["Reason", remark],
+    ],
+    closing: "Please review the reason above and raise a fresh request with revised quotations if required.",
+  });
   return { ok: true, message: `Quotation ${quotation.quotation_id} has been rejected.` };
 };
 
