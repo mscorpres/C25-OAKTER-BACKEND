@@ -867,7 +867,7 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
 });
 
 
-router.get("/fgTransactionIn", [auth.isAuthorized], async (req, res) => {
+router.get("/fgTransactionIn", async (req, res) => {
   const type = req.query.type;
 
   const validation = new Validator(req.query, {
@@ -958,7 +958,7 @@ router.get("/fgTransactionIn", [auth.isAuthorized], async (req, res) => {
           "DD-MM-YYYY HH:mm:ss"
         ),
         DOC_DATE: doc_date,
-        COMPONENT: element.p_name ? decode(element.p_name) : "--",
+        COMPONENT: element.p_name,
         PART: element.mfg_pro_apr_sku,
         PART_NEW: element.p_sku || "--",
         HSNCODE: hsncode,
@@ -1112,7 +1112,12 @@ router.get("/fgTransactionIn", [auth.isAuthorized], async (req, res) => {
       });
     }
   } catch (err) {
-    return helper.errorResponse(res, err);
+    console.log(err)
+    return res.json({
+      success:false,
+      message:"an error is occurred while processing the request",
+      error:err.message
+    })
   }
 });
 
