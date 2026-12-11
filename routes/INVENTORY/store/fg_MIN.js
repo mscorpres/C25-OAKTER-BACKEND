@@ -98,11 +98,11 @@ router.get("/fetchProductData4FG", [auth.isAuthorized], async (req, res) => {
     const bom =
       type !== "v01"
         ? stmt
-            .filter((r) => r.subject_id !== null)
-            .map((r) => ({
-              name: r.subject_name,
-              key: r.subject_id,
-            }))
+          .filter((r) => r.subject_id !== null)
+          .map((r) => ({
+            name: r.subject_name,
+            key: r.subject_id,
+          }))
         : [];
 
     const final = {
@@ -612,7 +612,7 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
   try {
     if (!req.file || !req.file.path) {
       return res.status(400).json({
-      
+
         message: { msg: "No file uploaded. Please upload an Excel file." },
         status: "error",
         success: false,
@@ -868,7 +868,7 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
 
 
 router.get("/fgTransactionIn", async (req, res) => {
-  const type = req.query.type;
+  const { type, data } = req.query;
 
   const validation = new Validator(req.query, {
     data: "required",
@@ -883,110 +883,43 @@ router.get("/fgTransactionIn", async (req, res) => {
     });
   }
 
-  // Shared helper to map DB rows to the target response shape
-  const formatFGTransactions = (rows) =>
-    rows.map((element) => {
-      // Cost Center
-      let cost_center = "N/A";
-      if (element.mfg_cost_center && element.mfg_cost_center !== "--") {
-        cost_center =
-          !element.cost_center_name || element.cost_center_name === ""
-            ? "N/A"
-            : `${element.cost_center_name} (${element.cost_center_short_name})`;
-      }
+  const VENDOR_TYPES = { v01: "Vendor", s01: "Sales-Return", o01: "Others" };
+  const valid = (v) => v && v !== "--";
 
-      // Vendor / Inward Type
-      let vendor = "N/A";
-      if (element.vendor_type === "v01") {
-        vendor = "Vendor";
-      } else if (element.vendor_type === "j01") {
-        vendor = "JWI";
-      } else if (element.vendor_type === "s01") {
-        vendor = "SortIn";
-      } else if (element.vendor_type === "r01") {
-        vendor = "RejIn";
-      } else if (element.vendor_type === "p01") {
-        vendor = "ProdReturn";
-      } else if (element.vendor_type === "BT") {
-        vendor = "Branch Transfer";
-      } else if (element.inward_type === "SALES-RETURN") {
-        vendor = "Sales Return";
-      }
-
-      // Currency (same rule as transactionIn)
-      const currency =
-        !element.currency_type ||
-        element.currency_type === "--" ||
-        element.currency_type === "" ||
-        element.currency_type === "364907247"
-          ? "INR"
-          : "USD";
-
-      // HSN Code (row-level first, fallback to product master)
-      const hsncode =
-        element.fg_hsn_code && element.fg_hsn_code !== "--"
-          ? element.fg_hsn_code
-          : element.p_hsncode && element.p_hsncode !== "--"
-            ? element.p_hsncode
-            : "--";
-
-      // Invoice & PO / WO Number
-      const invoice_number =
-        element.in_fg_invoice_id && element.in_fg_invoice_id !== "--"
-          ? element.in_fg_invoice_id
-          : element.fg_doc_id && element.fg_doc_id !== "--"
-            ? element.fg_doc_id
-            : "N/A";
-
-      const po_number =
-        element.wo_transaction_id && element.wo_transaction_id !== "--"
-          ? element.wo_transaction_id
-          : "N/A";
-
-      // DOC_DATE (handles DD-MM-YYYY already stored in in_fg_invoice_date)
-      const doc_date =
-        element.in_fg_invoice_date && element.in_fg_invoice_date !== "--"
-          ? element.in_fg_invoice_date
-          : element.fg_doc_date && element.fg_doc_date !== "--"
-            ? element.fg_doc_date
-            : "--";
-
-      return {
-        DATE: helper.dateFormat(
-          element.mfg_pro_apr_fulldate,
-          "YYYY-MM-DD HH:mm:ss",
-          "DD-MM-YYYY HH:mm:ss"
-        ),
-        DOC_DATE: doc_date,
-        COMPONENT: element.p_name,
-        PART: element.mfg_pro_apr_sku,
-        PART_NEW: element.p_sku || "--",
-        HSNCODE: hsncode,
-        TYPE: vendor,
-        LOCATION: element.loc_name || "N/A",
-        RATE: element.in_fg_rate,
-        CURRENCY: currency,
-        INQTY: helper.number(element.mfg_approve_in_qty),
-        UNIT: element.units_name || "--",
-        VENDOR: element.ven_name || "N/A",
-        PONUMBER: po_number,
-        INVOICENUMBER: invoice_number,
-        TRANSACTION: element.mfg_pro_apr_transaction,
-        ISSUEBY: element.user_name || "--",
-        COMMENT:
-          !element.fg_out_remark || element.fg_out_remark === ""
-            ? "--"
-            : element.fg_out_remark,
-        PROJECT:
-          element.mfg_project_id && element.mfg_project_id !== "--"
-            ? element.mfg_project_id
-            : "N/A",
-        COSTCENTER: cost_center,
-        invoiceStatus: Boolean(element.has_invoice),
-        MST_MFGCODE: element.mfg_ref_transid_1 || "--",
-        MNL_MFGCODE: element.mfg_ref_transid_2 || "--",
-      };
-    });
+  const formatRow = (e) => ({
+    DATE: helper.dateFormat(
+      e.mfg_pro_apr_fulldate,
+      "YYYY-MM-DD HH:mm:ss",
+      "DD-MM-YYYY HH:mm:ss"
+    ),
+    DOC_DATE: e.in_fg_invoice_date,
+    COMPONENT: e.p_name,
+    PART: e.mfg_pro_apr_sku,
+    HSNCODE: e.fg_hsn_code,
+    TYPE: VENDOR_TYPES[e.vendor_type] || "N/A",
+    LOCATION: e.loc_name || "N/A",
+    RATE: e.in_fg_rate,
+    CURRENCY:
+      !e.currency_type || e.currency_type === "--" || e.currency_type === "364907247"
+        ? "INR"
+        : "USD",
+    INQTY: helper.number(e.mfg_approve_in_qty),
+    UNIT: e.units_name || "--",
+    VENDOR: e.ven_name || "N/A",
+    INVOICENUMBER: valid(e.in_fg_invoice_id)
+      ? e.in_fg_invoice_id
+      : valid(e.fg_doc_id)
+        ? e.fg_doc_id
+        : "N/A",
+    TRANSACTION: e.mfg_pro_apr_transaction,
+    ISSUEBY: e.user_name || "--",
+    COMMENT: e.fg_out_remark || "--",
+    PROJECT: valid(e.mfg_project_id) ? e.mfg_project_id : "N/A",
+    COSTCENTER:
+      valid(e.mfg_cost_center) && e.cost_center_name
+        ? `${e.cost_center_name} (${e.cost_center_short_name})`
+        : "N/A",
+  });
 
   const baseSelect = `
     SELECT
@@ -1001,126 +934,92 @@ router.get("/fgTransactionIn", async (req, res) => {
       cost_center.cost_center_name,
       cost_center.cost_center_short_name,
       EXISTS (
-        SELECT 1
-        FROM ims_min_invoices
+        SELECT 1 FROM ims_min_invoices
         WHERE ims_min_invoices.min_min_id = mfg_production_3.mfg_pro_apr_transaction
       ) AS has_invoice
     FROM mfg_production_3
-    LEFT JOIN products
-      ON mfg_production_3.mfg_pro_apr_sku = products.p_sku
-    LEFT JOIN units
-      ON products.p_uom = units.units_id
+    LEFT JOIN products ON mfg_production_3.mfg_pro_apr_sku = products.p_sku
+    LEFT JOIN units ON products.p_uom = units.units_id
     LEFT JOIN location_main
       ON mfg_production_3.mfg_pro_location_in = location_main.location_key
       AND location_main.loc_status = 'ACTIVE'
-    LEFT JOIN admin_login
-      ON mfg_production_3.mfg_pro_apr_by = admin_login.CustID
+    LEFT JOIN admin_login ON mfg_production_3.mfg_pro_apr_by = admin_login.CustID
     LEFT JOIN ven_basic_detail
       ON mfg_production_3.in_vendor_name = ven_basic_detail.ven_register_id
     LEFT JOIN cost_center
       ON cost_center.cost_center_key = mfg_production_3.mfg_cost_center
   `;
 
+  // Common filter: only FGMIN, active, and the 3 allowed vendor types
+  const baseWhere = `
+    WHERE mfg_production_3.type = 'FGMIN'
+      AND mfg_production_3.fg_status = 'ACTIVE'
+      AND mfg_production_3.vendor_type IN ('v01', 'o01', 's01')
+  `;
+
   try {
+    let whereExtra, replacements;
+
     if (type === "M") {
-      const searchValue = req.query.data;
-      const date = searchValue.match(/([0-9]{2})-([0-9]{2})-([0-9]{4})/g);
+      const dates = data.match(/\d{2}-\d{2}-\d{4}/g);
+      if (!dates || dates.length < 2) {
+        return res.json({ success: false, message: "Invalid date format", status: "error" });
+      }
 
-      if (!date || date.length < 2) {
+      const d1 = moment(dates[0], "DD-MM-YYYY");
+      const d2 = moment(dates[1], "DD-MM-YYYY");
+
+      if (d2.diff(d1, "months") > 3) {
         return res.json({
           success: false,
-          message: "Invalid date format",
           status: "error",
+          message: "on the w.e.f Nov 11, 2021: We can provide you 90 days OR (3 months) data only",
         });
       }
 
-      const date1 = moment(date[0], "DD-MM-YYYY").format("YYYY-MM-DD");
-      const date2 = moment(date[1], "DD-MM-YYYY").format("YYYY-MM-DD");
-      const durationInMonths = moment(date[1], "DD-MM-YYYY").diff(
-        moment(date[0], "DD-MM-YYYY"),
-        "months"
-      );
-
-      if (durationInMonths > 3) {
-        return res.json({
-          status: "error",
-          message:
-            "on the w.e.f Nov 11, 2021: We can provide you 90 days OR (3 months) data only",
-          success: false,
-        });
-      }
-
-      const result = await invtDB.query(
-        `${baseSelect}
-         WHERE mfg_production_3.type = 'FGMIN'
-           AND mfg_production_3.fg_status = 'ACTIVE'
-           AND mfg_production_3.mfg_pro_apr_transaction IS NOT NULL
-           AND mfg_production_3.mfg_pro_apr_transaction != '--'
-           AND DATE_FORMAT(mfg_production_3.mfg_pro_apr_fulldate, '%Y-%m-%d') BETWEEN :date1 AND :date2
-         ORDER BY mfg_production_3.mfg_pro_apr_fulldate DESC`,
-        {
-          replacements: { date1, date2 },
-          type: invtDB.QueryTypes.SELECT,
-        }
-      );
-
-      if (result.length === 0) {
-        return res.json({
-          success: false,
-          message: "No Data Found",
-          status: "error",
-        });
-      }
-
-      return res.json({
-        success: true,
-        status: "success",
-        data: formatFGTransactions(result),
-      });
+      whereExtra = `
+        AND mfg_production_3.mfg_pro_apr_transaction IS NOT NULL
+        AND mfg_production_3.mfg_pro_apr_transaction != '--'
+        AND DATE_FORMAT(mfg_production_3.mfg_pro_apr_fulldate, '%Y-%m-%d') BETWEEN :date1 AND :date2`;
+      replacements = { date1: d1.format("YYYY-MM-DD"), date2: d2.format("YYYY-MM-DD") };
     } else if (type === "MIN") {
-      // Optional: search directly by FG MIN transaction number
-      const result = await invtDB.query(
-        `${baseSelect}
-         WHERE mfg_production_3.type = 'FGMIN'
-           AND mfg_production_3.fg_status = 'ACTIVE'
-           AND mfg_production_3.mfg_pro_apr_transaction LIKE CONCAT('%', :txn, '%')
-         ORDER BY mfg_production_3.mfg_pro_apr_fulldate DESC`,
-        {
-          replacements: { txn: req.query.data },
-          type: invtDB.QueryTypes.SELECT,
-        }
-      );
-
-      if (result.length === 0) {
-        return res.json({
-          success: false,
-          message: "No Data Found",
-          status: "error",
-        });
-      }
-
-      return res.json({
-        success: true,
-        status: "success",
-        data: formatFGTransactions(result),
-      });
-    } else {
+      whereExtra = `AND mfg_production_3.mfg_pro_apr_transaction LIKE CONCAT('%', :txn, '%')`;
+      replacements = { txn: data };
+    } else if (type === "VENDOR") {
+  whereExtra = `AND TRIM(mfg_production_3.in_vendor_name) = TRIM(:vendorCode)`;
+  replacements = { vendorCode: data };
+}
+    else {
       return res.json({
         success: false,
         message: "You have selected an invalid operation",
         status: "error",
       });
     }
+
+    
+
+    const result = await invtDB.query(
+      `${baseSelect} ${baseWhere} ${whereExtra}
+       ORDER BY mfg_production_3.mfg_pro_apr_fulldate DESC`,
+      { replacements, type: invtDB.QueryTypes.SELECT }
+    );
+
+    if (result.length === 0) {
+      return res.json({ success: false, message: "No Data Found", status: "error" });
+    }
+
+    return res.json({ success: true, status: "success", data: result.map(formatRow) });
   } catch (err) {
-    console.log(err)
+    console.log(err);
     return res.json({
-      success:false,
-      message:"an error is occurred while processing the request",
-      error:err.message
-    })
+      success: false,
+      status: "error",
+      message: "an error is occurred while processing the request",
+      error: err.message,
+    });
   }
 });
-
 
 
 module.exports = router;
