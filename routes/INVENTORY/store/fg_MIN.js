@@ -868,7 +868,7 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
 
 
 router.get("/fgTransactionIn", async (req, res) => {
-  const { type, data } = req.query;
+  const { type, data, vendor_type } = req.query;
 
   const validation = new Validator(req.query, {
     data: "required",
@@ -885,6 +885,20 @@ router.get("/fgTransactionIn", async (req, res) => {
 
   const VENDOR_TYPES = { v01: "Vendor", s01: "Sales-Return", o01: "Others" };
   const valid = (v) => v && v !== "--";
+
+  // Validate optional vendor_type filter (v01 | s01 | o01 | ALL)
+  const normalizedVendorType = vendor_type ? String(vendor_type).trim().toLowerCase() : "";
+  if (
+    normalizedVendorType &&
+    normalizedVendorType !== "all" &&
+    !VENDOR_TYPES[normalizedVendorType]
+  ) {
+    return res.json({
+      success: false,
+      message: "Invalid vendor_type. Allowed values: v01, s01, o01, ALL",
+      status: "error",
+    });
+  }
 
   const formatRow = (e) => ({
     DATE: helper.dateFormat(
@@ -950,15 +964,25 @@ router.get("/fgTransactionIn", async (req, res) => {
       ON cost_center.cost_center_key = mfg_production_3.mfg_cost_center
   `;
 
-  // Common filter: only FGMIN, active, and the 3 allowed vendor types
+  // Filter specific vendor_type if provided, otherwise fetch all 3
+  const vendorTypeWhere =
+    normalizedVendorType && normalizedVendorType !== "all"
+      ? `AND mfg_production_3.vendor_type = :vendorType`
+      : `AND mfg_production_3.vendor_type IN ('v01', 'o01', 's01')`;
+
   const baseWhere = `
     WHERE mfg_production_3.type = 'FGMIN'
       AND mfg_production_3.fg_status = 'ACTIVE'
-      AND mfg_production_3.vendor_type IN ('v01', 'o01', 's01')
+      ${vendorTypeWhere}
   `;
 
   try {
-    let whereExtra, replacements;
+    let whereExtra = "";
+    const replacements = {};
+
+    if (normalizedVendorType && normalizedVendorType !== "all") {
+      replacements.vendorType = normalizedVendorType;
+    }
 
     if (type === "M") {
       const dates = data.match(/\d{2}-\d{2}-\d{4}/g);
@@ -981,23 +1005,21 @@ router.get("/fgTransactionIn", async (req, res) => {
         AND mfg_production_3.mfg_pro_apr_transaction IS NOT NULL
         AND mfg_production_3.mfg_pro_apr_transaction != '--'
         AND DATE_FORMAT(mfg_production_3.mfg_pro_apr_fulldate, '%Y-%m-%d') BETWEEN :date1 AND :date2`;
-      replacements = { date1: d1.format("YYYY-MM-DD"), date2: d2.format("YYYY-MM-DD") };
+      replacements.date1 = d1.format("YYYY-MM-DD");
+      replacements.date2 = d2.format("YYYY-MM-DD");
     } else if (type === "MIN") {
       whereExtra = `AND mfg_production_3.mfg_pro_apr_transaction LIKE CONCAT('%', :txn, '%')`;
-      replacements = { txn: data };
+      replacements.txn = data;
     } else if (type === "VENDOR") {
-  whereExtra = `AND TRIM(mfg_production_3.in_vendor_name) = TRIM(:vendorCode)`;
-  replacements = { vendorCode: data };
-}
-    else {
+      whereExtra = `AND TRIM(mfg_production_3.in_vendor_name) = TRIM(:vendorCode)`;
+      replacements.vendorCode = data;
+    } else {
       return res.json({
         success: false,
         message: "You have selected an invalid operation",
         status: "error",
       });
     }
-
-    
 
     const result = await invtDB.query(
       `${baseSelect} ${baseWhere} ${whereExtra}
