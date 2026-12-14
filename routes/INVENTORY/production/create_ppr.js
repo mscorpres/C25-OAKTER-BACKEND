@@ -127,15 +127,15 @@ router.post("/fetchProductData", [auth.isAuthorized], async (req, res) => {
 
 
 
-router.post("/fetchProductDataByKey",[auth.isAuthorized], async (req, res) => {
+router.post("/fetchProductDataByKey", [auth.isAuthorized], async (req, res) => {
   let validation = new Validator(req.body, {
     search: "required",
   });
 
   if (validation.fails()) {
     return res.json({
-      success:false,
-      massage:helper.firstErrorValidatorjs(validation) ,
+      success: false,
+      massage: helper.firstErrorValidatorjs(validation),
       status: "error",
     });
   }
@@ -154,44 +154,48 @@ router.post("/fetchProductDataByKey",[auth.isAuthorized], async (req, res) => {
       return res.json({
         success: false,
         status: "error",
-        message: "No Product Found" ,
+        message: "No Product Found",
       });
     }
 
     const product = prod_stmt[0];
-    const resolvedSku = product.p_sku;
+    const resolvedSku = String(product.p_sku).trim();
     const product_name = product.p_name;
     const product_sku = product.p_sku;
     const uom = product.units_name;
 
-    // Step 2: Fetch BOM using resolved SKU
+    // Normalize: strip leading "SR" (case-insensitive) to get the base SKU,
+    // then build both variants so BOMs of either product are returned
+    const baseSku = resolvedSku.replace(/^SR/i, "");
+    const srSku = "SR" + baseSku;
+
+    // Step 2: Fetch BOMs for both base SKU and SR-prefixed SKU
     let stmt = await invtDB.query(
-      "SELECT `subject_id`,`subject_name` FROM `bom_recipe` WHERE `bom_product_sku` = :skucode AND bom_status = 'ENABLE'",
+      `SELECT DISTINCT subject_id, subject_name
+       FROM bom_recipe
+       WHERE bom_product_sku IN (:skuList)
+         AND bom_status = 'ENABLE'`,
       {
-        replacements: { skucode: resolvedSku },
+        replacements: { skuList: [baseSku, srSku] },
         type: invtDB.QueryTypes.SELECT,
       }
     );
 
     if (stmt.length === 0) {
       return res.json({
-        success:false,
+        success: false,
         status: "error",
         message: "No Bom Found",
       });
     }
 
-    let boms = stmt.map((item) => ({ id: item.subject_id, text: item.subject_name }));
-
-    const result = {
-      // product_name,
-      // product_sku,
-      // uom,
-      boms,
-    }
+    let boms = stmt.map((item) => ({
+      id: item.subject_id,
+      text: item.subject_name,
+    }));
 
     return res.json({
-      success:true,
+      success: true,
       status: "success",
       data: boms,
       // other: {
@@ -199,14 +203,13 @@ router.post("/fetchProductDataByKey",[auth.isAuthorized], async (req, res) => {
       //   product_sku,
       //   uom,
       // },
-      // bom: boms,
     });
-
   } catch (err) {
     return res.json({
-      success:false,
+      success: false,
       status: "error",
-      message: "Internal Error!!! If this condition persists, contact your system administrator",
+      message:
+        "Internal Error!!! If this condition persists, contact your system administrator",
       error: err.stack,
     });
   }
