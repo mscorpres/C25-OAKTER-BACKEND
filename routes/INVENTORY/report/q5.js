@@ -151,10 +151,30 @@ router.post("/", [auth.isAuthorized], async (req, res) => {
       location_key = "2023112717142196";
     }
 
-    const stmt_comp_details = await invtDB.query("SELECT c_part_no , c_name , attribute_code, c_new_part_no, units_name FROM components LEFT JOIN units ON units.units_id = components.c_uom WHERE component_key = :component_key", {
-      replacements: { component_key: component },
-      type: invtDB.QueryTypes.SELECT,
-    });
+    const stmt_comp_details = await invtDB.query(
+      "SELECT c_part_no, c_name, attribute_code, c_new_part_no, c_type, units_name FROM components LEFT JOIN units ON units.units_id = components.c_uom WHERE component_key = :component_key",
+      {
+        replacements: { component_key: component },
+        type: invtDB.QueryTypes.SELECT,
+      }
+    );
+
+    if (stmt_comp_details.length === 0) {
+      return res.json({
+        success: false,
+        status: "error",
+        message: "Component not found.",
+      });
+    }
+
+    if (String(stmt_comp_details[0].c_type || "R").trim().toUpperCase() === "S") {
+      return res.json({
+        success: false,
+        status: "error",
+        part_type: "SERVICE",
+        message: `Part ${stmt_comp_details[0].c_part_no} (${stmt_comp_details[0].c_name}) is a Service part. Stock quantity is not tracked for service parts.`,
+      });
+    }
 
     let stmt_get_q4_location = await invtDB.query("SELECT locations FROM `location_allotted` WHERE `loc_all_key` = :location_key", {
       replacements: { location_key: location_key },
