@@ -866,7 +866,7 @@ router.post("/upload/item", upload1.single("file"), async (req, res) => {
   }
 });
 
-router.get("/fgTransactionIn", async (req, res) => {
+router.get("/fgTransactionIn",[auth.isAuthorized], async (req, res) => {
   const { type, data, vendor_type } = req.query;
 
   const validation = new Validator(req.query, {
