@@ -2,7 +2,7 @@ const express = require("express");
 const router = express.Router();
 
 let { invtDB } = require("../../../../config/db/connection");
-
+const { newWeightedAverageRate } = require("../../../../helper/utils/newAvgRate")
 const auth = require("../../../../middleware/auth");
 const permission = require("../../../../middleware/permission");
 const Validator = require("validatorjs");
@@ -336,14 +336,26 @@ router.post("/fetchComponentDetails", [auth.isAuthorized], async (req, res) => {
       });
     }
 
-    const comp_result = comp_stmt.map((comp_data) => ({
-      key: comp_data.component_key,
-      partno: comp_data.c_part_no,
-      name: comp_data.c_name,
-      qty: comp_data.qty,
-      unit: comp_data.units_name,
-      type: comp_data.bom_catergory,
-    }));
+
+    const comp_result = await Promise.all(
+      comp_stmt.map(async (comp_data) => {
+        const rateRes = await newWeightedAverageRate(
+          comp_data.component_key,
+          moment(comp_data.insert_date).format("DD-MM-YYYY"),
+          comp_data.ID
+        );
+
+        return {
+          key: comp_data.component_key,
+          partno: comp_data.c_part_no,
+          name: comp_data.c_name,
+          qty: comp_data.qty,
+          unit: comp_data.units_name,
+          type: comp_data.bom_catergory,
+          rate: rateRes ?? 0,
+        };
+      })
+    );
 
     return res.status(200).json({
       success: true,
