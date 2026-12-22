@@ -17,6 +17,7 @@ let {
   tallyDB,
   invtOakterDB,
 } = require("../../../../config/db/connection");
+const { normalizeGoogleSheetVendor } = require("../../../../helper/utils/vendorSheetNormalizer");
 
 
 const Validator = require("validatorjs");
@@ -1452,5 +1453,405 @@ router.post("/addLogin", [auth.isAuthorized], async (req, res) => {
     return helper.errorResponse(res, error);
   }
 });
+
+// API 1: Google Sheet Webhook -> Saves as PENDING (NO JWT Auth)
+// POST /vendor-requests/webhook/google-sheet
+// ============================================================
+router.post("/vendor-requests/webhook/google-sheet", async (req, res) => {
+  try {
+    const incomingSecret = String(req.headers["x-webhook-secret"] || "").trim();
+    const expectedSecret = String(process.env.GOOGLE_WEBHOOK_SECRET || "").trim();
+
+    if (!expectedSecret || !incomingSecret || incomingSecret !== expectedSecret) {
+      return res.status(401).json({
+        success: false,
+        status: "error",
+        code: 401,
+        message: "Unauthorized webhook request",
+      });
+    }
+
+    const v = normalizeGoogleSheetVendor(req.body);
+    if (!v.company_name || !v.registration_id) {
+      return res.status(400).json({
+        success: false,
+        status: "error",
+        code: 400,
+        message: "Missing Company Name or Registration ID, row skipped",
+      });
+    }
+
+    // No-op update on duplicate keeps existing PENDING/APPROVED/REJECTED status and updated_at intact
+    const [, affectedRows] = await invtDB.query(
+      `INSERT INTO vendor_registration_requests (
+        registration_id, status, source, submitted_at,
+        recorded_email, gst_registered, gst_no, company_name, business_type,
+        commencement_date, cin_number, pan_number, payment_terms_days, currency_of_ledger,
+        branch_name, business_address, city, state_ut, pin_code,
+        reference_person, contact_person_name, designation, contact_no, alt_contact_no,
+        fax_no, email_id, alt_email_id,
+        msme_registered, msme_year, udyam_reg_no, enterprise_type, major_activity,
+        einvoice_applicable, einvoice_applicable_date,
+        bank_name, bank_account_name, account_type, bank_account_no, ifsc_code,
+        bank_branch, bank_branch_address, payment_mode,
+        pan_attachment_url, gst_attachment_url, msme_attachment_url, cancelled_cheque_url,
+        document_names, authorised_signatory, declaration_accepted, raw_payload
+      ) VALUES (
+        :registration_id, 'PENDING', :source, :submitted_at,
+        :recorded_email, :gst_registered, :gst_no, :company_name, :business_type,
+        :commencement_date, :cin_number, :pan_number, :payment_terms_days, :currency_of_ledger,
+        :branch_name, :business_address, :city, :state_ut, :pin_code,
+        :reference_person, :contact_person_name, :designation, :contact_no, :alt_contact_no,
+        :fax_no, :email_id, :alt_email_id,
+        :msme_registered, :msme_year, :udyam_reg_no, :enterprise_type, :major_activity,
+        :einvoice_applicable, :einvoice_applicable_date,
+        :bank_name, :bank_account_name, :account_type, :bank_account_no, :ifsc_code,
+        :bank_branch, :bank_branch_address, :payment_mode,
+        :pan_attachment_url, :gst_attachment_url, :msme_attachment_url, :cancelled_cheque_url,
+        :document_names, :authorised_signatory, :declaration_accepted, :raw_payload
+      )
+      ON DUPLICATE KEY UPDATE
+        registration_id = registration_id`,
+      {
+        replacements: v,
+        type: invtDB.QueryTypes.INSERT,
+      }
+    );
+
+    return res.status(200).json({
+      success: true,
+      status: "success",
+      code: 200,
+      registration_id: v.registration_id,
+      inserted: affectedRows === 1,
+    });
+  } catch (err) {
+    console.error("Error in /vendor-requests/webhook/google-sheet:", err);
+    return res.status(500).json({
+      success: false,
+      status: "error",
+      code: 500,
+      message: err.parent?.sqlMessage || err.message || "Database save failed",
+    });
+  }
+});
+
+// ============================================================
+// API 2: List Pending / Approved / Rejected Vendors + Counts
+// GET /vendor-requests?status=PENDING&search=&page=1&limit=20
+// ============================================================
+router.get("/vendor-requests", [auth.isAuthorized], async (req, res) => {
+  try {
+    const rawStatus = String(req.query.status || "PENDING").toUpperCase();
+    const allowedStatuses = ["PENDING", "APPROVED", "REJECTED", "ALL"];
+    const status = allowedStatuses.includes(rawStatus) ? rawStatus : "PENDING";
+
+    const search = cleanText(req.query.search);
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
+    const offset = (page - 1) * limit;
+
+    const where = [];
+    const replacements = { limit, offset };
+
+    if (status !== "ALL") {
+      where.push("status = :status");
+      replacements.status = status;
+    }
+
+    if (search) {
+      where.push(
+        "(company_name LIKE :search OR registration_id LIKE :search OR gst_no LIKE :search OR pan_number LIKE :search OR reference_person LIKE :search)"
+      );
+      replacements.search = `%${search}%`;
+    }
+
+    const whereSQL = where.length ? `WHERE ${where.join(" AND ")}` : "";
+
+    const [rows, totalResult, countRows] = await Promise.all([
+      invtDB.query(
+        `SELECT
+           id, registration_id, status, source, submitted_at,
+           company_name, gst_no, pan_number, city, state_ut,
+           contact_person_name, contact_no, email_id,
+           reference_person, approved_vendor_id, rejection_reason,
+           reviewed_by, reviewed_at
+         FROM vendor_registration_requests
+         ${whereSQL}
+         ORDER BY submitted_at DESC, id DESC
+         LIMIT :limit OFFSET :offset`,
+        { replacements, type: invtDB.QueryTypes.SELECT }
+      ),
+      invtDB.query(
+        `SELECT COUNT(*) AS total FROM vendor_registration_requests ${whereSQL}`,
+        { replacements, type: invtDB.QueryTypes.SELECT }
+      ),
+      invtDB.query(
+        `SELECT status, COUNT(*) AS cnt FROM vendor_registration_requests GROUP BY status`,
+        { type: invtDB.QueryTypes.SELECT }
+      ),
+    ]);
+
+    const counts = { PENDING: 0, APPROVED: 0, REJECTED: 0 };
+    countRows.forEach((r) => {
+      counts[r.status] = Number(r.cnt) || 0;
+    });
+
+    const total = Number(totalResult[0]?.total) || 0;
+
+    return res.json({
+      success: true,
+      status: "success",
+      code: 200,
+      counts,
+      pagination: {
+        page,
+        limit,
+        total,
+        total_pages: Math.ceil(total / limit),
+      },
+      data: rows,
+    });
+  } catch (err) {
+    console.error("Error in GET /vendor-requests:", err);
+    return res.json({
+      success: false,
+      status: "error",
+      code: 500,
+      message: err.parent?.sqlMessage || err.message || "Something went wrong",
+    });
+  }
+});
+
+// ============================================================
+// API 3: Get Single Request Details (Mapped to /addVendor keys)
+// GET /vendor-requests/:id
+// ============================================================
+router.get("/vendor-requests/:id", [auth.isAuthorized], async (req, res) => {
+  try {
+    if (!/^\d+$/.test(req.params.id)) {
+      return res.json({
+        success: false,
+        status: "error",
+        code: 400,
+        message: "Invalid request id",
+      });
+    }
+
+    const [row] = await invtDB.query(
+      `SELECT * FROM vendor_registration_requests WHERE id = :id`,
+      {
+        replacements: { id: Number(req.params.id) },
+        type: invtDB.QueryTypes.SELECT,
+      }
+    );
+
+    if (!row) {
+      return res.json({
+        success: false,
+        status: "error",
+        code: 404,
+        message: "Vendor request not found",
+      });
+    }
+
+    // Duplicate check against BOTH live DBs (skip empty/null values to avoid false matches)
+    const dupConds = [];
+    const dupParams = {};
+    if (row.pan_number) {
+      dupConds.push("ven_pan_no = :pan");
+      dupParams.pan = row.pan_number;
+    }
+    if (row.company_name) {
+      dupConds.push("ven_name = :name");
+      dupParams.name = row.company_name;
+    }
+
+    let duplicates = [];
+    if (dupConds.length > 0) {
+      const dupSQL = `SELECT ven_register_id, ven_name, ven_pan_no
+                      FROM ven_basic_detail
+                      WHERE ${dupConds.join(" OR ")}`;
+      const [dup1, dup2] = await Promise.all([
+        invtDB.query(dupSQL, { replacements: dupParams, type: invtDB.QueryTypes.SELECT }),
+        invtOakterDB.query(dupSQL, { replacements: dupParams, type: invtOakterDB.QueryTypes.SELECT }),
+      ]);
+      duplicates = [
+        ...dup1.map((d) => ({ ...d, db: "invtDB" })),
+        ...dup2.map((d) => ({ ...d, db: "invtOakterDB" })),
+      ];
+    }
+
+    // First 2 digits of GSTIN = GST state code (e.g., "07", "08", "09")
+    // Strip leading zero if your state_code table stores "7", "8", "9"
+    const gstStateCode =
+      row.gst_no && /^\d{2}/.test(row.gst_no) ? row.gst_no.slice(0, 2) : "";
+
+    return res.json({
+      success: true,
+      status: "success",
+      code: 200,
+      warnings: {
+        possible_duplicate: duplicates.length > 0,
+        matched_vendors: duplicates,
+      },
+      data: {
+        request_id: row.id,
+        registration_id: row.registration_id,
+        queue_status: row.status,
+        submitted_at: row.submitted_at,
+        reference_person: row.reference_person || "",
+        approved_vendor_id: row.approved_vendor_id || null,
+        rejection_reason: row.rejection_reason || null,
+
+        // Direct match for req.body.vendor in POST /addVendor
+        vendor: {
+          request_id: row.id,
+          vendorname: row.company_name || "",
+          panno: row.pan_number || "",
+          cinno: row.cin_number || "",
+          term_days: row.payment_terms_days || 30,
+          eInvoice: row.einvoice_applicable ? "Y" : "N",
+          // Format to DD-MM-YYYY on frontend if your date picker expects it
+          dateOfApplicability: row.einvoice_applicable_date || "",
+          msme_status: row.msme_registered ? "Y" : "N",
+          msme_year: row.msme_year || "",
+          msme_id: row.udyam_reg_no || "",
+          msme_type: row.enterprise_type || "",
+          msme_activity: row.major_activity || "",
+          msme_effective_from: "", // Not in sheet; reviewer fills if required
+          documentName: row.document_names || "",
+        },
+
+        // Direct match for req.body.branch in POST /addVendor
+        branch: {
+          branch: row.branch_name || "",
+          state: gstStateCode,
+          state_name: row.state_ut || "",
+          city: row.city || "",
+          address: row.business_address || "",
+          pincode: row.pin_code || "",
+          mobile: row.contact_no || "",
+          fax: row.fax_no || "",
+          email: row.email_id || "",
+          gstin: row.gst_no || "",
+          bank_name: row.bank_name || "",
+          bank_branch: row.bank_branch || "",
+          ifs_code: row.ifsc_code || "",
+          account_no: row.bank_account_no || "",
+          transaction_type: row.payment_mode || "",
+          ledger_currency: row.currency_of_ledger || "INR",
+        },
+
+        // Extra metadata from sheet for reviewer inspection
+        extra: {
+          business_type: row.business_type || "",
+          commencement_date: row.commencement_date || "",
+          contact_person_name: row.contact_person_name || "",
+          designation: row.designation || "",
+          alt_contact_no: row.alt_contact_no || "",
+          alt_email_id: row.alt_email_id || "",
+          bank_account_name: row.bank_account_name || "",
+          account_type: row.account_type || "",
+          bank_branch_address: row.bank_branch_address || "",
+          authorised_signatory: row.authorised_signatory || "",
+          declaration_accepted: Boolean(row.declaration_accepted),
+        },
+
+        attachments: {
+          pan: {
+            url: row.pan_attachment_url,
+            preview_url: toDrivePreviewUrl(row.pan_attachment_url),
+          },
+          gst: {
+            url: row.gst_attachment_url,
+            preview_url: toDrivePreviewUrl(row.gst_attachment_url),
+          },
+          msme: {
+            url: row.msme_attachment_url,
+            preview_url: toDrivePreviewUrl(row.msme_attachment_url),
+          },
+          cancelled_cheque: {
+            url: row.cancelled_cheque_url,
+            preview_url: toDrivePreviewUrl(row.cancelled_cheque_url),
+          },
+        },
+      },
+    });
+  } catch (err) {
+    console.error("Error in GET /vendor-requests/:id:", err);
+    return res.json({
+      success: false,
+      status: "error",
+      code: 500,
+      message: err.parent?.sqlMessage || err.message || "Something went wrong",
+    });
+  }
+});
+
+// ============================================================
+// API 4: Reject Pending Vendor Request
+// POST /vendor-requests/:id/reject
+// ============================================================
+router.post("/vendor-requests/:id/reject", [auth.isAuthorized], async (req, res) => {
+  try {
+    if (!/^\d+$/.test(req.params.id)) {
+      return res.json({
+        success: false,
+        status: "error",
+        code: 400,
+        message: "Invalid request id",
+      });
+    }
+
+    const reason = cleanText(req.body.rejection_reason) || "Rejected after review";
+    const reviewedAt = moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
+
+    const [, affectedRows] = await invtDB.query(
+      `UPDATE vendor_registration_requests
+       SET status = 'REJECTED',
+           rejection_reason = :reason,
+           reviewed_by = :reviewedBy,
+           reviewed_at = :reviewedAt
+       WHERE id = :id AND status = 'PENDING'`,
+      {
+        replacements: {
+          id: Number(req.params.id),
+          reason,
+          reviewedBy: req.logedINUser,
+          reviewedAt,
+        },
+        type: invtDB.QueryTypes.UPDATE,
+      }
+    );
+
+    if (!affectedRows) {
+      return res.json({
+        success: false,
+        status: "error",
+        code: 409,
+        message: "Request not found or already processed",
+      });
+    }
+
+    return res.json({
+      success: true,
+      status: "success",
+      code: 200,
+      message: "Vendor request rejected successfully",
+    });
+  } catch (err) {
+    console.error("Error in POST /vendor-requests/:id/reject:", err);
+    return res.json({
+      success: false,
+      status: "error",
+      code: 500,
+      message: err.parent?.sqlMessage || err.message || "Something went wrong",
+    });
+  }
+});
+
+
+
 
 module.exports = router;
