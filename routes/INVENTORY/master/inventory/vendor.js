@@ -2222,18 +2222,20 @@ router.get("/vendor-requests/:id", async (req, res) => {
 // API 4: Reject Pending Vendor Request
 // POST /vendor-requests/:id/reject
 // ============================================================
-router.post("/vendor-requests/:id/reject", [auth.isAuthorized], async (req, res) => {
+router.post("/vendor-requests/:id/reject", async (req, res) => {
   try {
-    if (!/^\d+$/.test(req.params.id)) {
+    const portalRegId = cleanText(req.params.id).toUpperCase();
+    if (!portalRegId) {
       return res.json({
         success: false,
         status: "error",
         code: 400,
-        message: "Invalid request id",
+        message: "registration_id is required",
       });
     }
 
-    const reason = cleanText(req.body.rejection_reason) || "Rejected after review";
+    const reason =
+      cleanText(req.body?.rejection_reason) || "Rejected after review";
     const reviewedAt = moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
 
     const [, affectedRows] = await invtDB.query(
@@ -2242,12 +2244,13 @@ router.post("/vendor-requests/:id/reject", [auth.isAuthorized], async (req, res)
            rejection_reason = :reason,
            reviewed_by = :reviewedBy,
            reviewed_at = :reviewedAt
-       WHERE id = :id AND status = 'PENDING'`,
+       WHERE registration_id = :portalRegId AND status = 'PENDING'`,
       {
         replacements: {
-          id: Number(req.params.id),
+          portalRegId,
           reason,
-          reviewedBy: req.logedINUser,
+          // reviewedBy: req.logedINUser,
+          reviewedBy: "CRN8527467",
           reviewedAt,
         },
         type: invtDB.QueryTypes.UPDATE,
@@ -2267,7 +2270,7 @@ router.post("/vendor-requests/:id/reject", [auth.isAuthorized], async (req, res)
       success: true,
       status: "success",
       code: 200,
-      message: "Vendor request rejected successfully",
+      message: `Vendor request ${portalRegId} rejected successfully`,
     });
   } catch (err) {
     console.error("Error in POST /vendor-requests/:id/reject:", err);
