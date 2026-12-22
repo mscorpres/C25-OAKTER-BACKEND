@@ -30,19 +30,53 @@ function getRandomCode(min, max) {
 }
 //
 
+const cleanStr = (val) => {
+  if (val === null || val === undefined) return null;
+  const s = String(val).replace(/\s+/g, " ").trim();
+  if (!s || ["--", "-", "N/A", "NA", "NULL", "UNDEFINED"].includes(s.toUpperCase())) {
+    return null;
+  }
+  return s;
+};
+
 const cleanText = (val) =>
   val === undefined || val === null ? "" : String(val).replace(/\s+/g, " ").trim();
 
-const cleanNumStr = (val) => {
+const cleanDate = (val) => {
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    return moment(val).format("YYYY-MM-DD");
+  }
   const s = cleanStr(val);
-  return s ? s.replace(/\.0+$/, "") : null;
+  if (!s) return null;
+  const formats = [
+    "YYYY-MM-DD",
+    "DD-MM-YYYY",
+    "D-M-YYYY",
+    "DD/MM/YYYY",
+    "D/M/YYYY",
+    "MM/DD/YYYY",
+    "M/D/YYYY",
+    "YYYY-MM-DD HH:mm:ss",
+    "DD/MM/YYYY HH:mm:ss",
+    "MM/DD/YYYY HH:mm:ss",
+    moment.ISO_8601,
+  ];
+  const m = moment(s, formats, true);
+  if (m.isValid()) return m.format("YYYY-MM-DD");
+  const loose = moment(s);
+  return loose.isValid() ? loose.format("YYYY-MM-DD") : null;
 };
-
+const safeRollback = async (t) => {
+  try {
+    if (t && !t.finished) await t.rollback();
+  } catch (_) {}
+};
 // Ensure folder exists or create it
 const uploadFolder = path.join(__dirname, "./../../../../uploads/vendorDoc");
 if (!fs.existsSync(uploadFolder)) {
   fs.mkdirSync(uploadFolder, { recursive: true });
 }
+
 
 var storage = multer.diskStorage({
   destination: function (req, file, cb) {
@@ -69,6 +103,12 @@ const toDrivePreviewUrl = (url) => {
     String(url).match(/[?&]id=([a-zA-Z0-9_-]+)/) ||
     String(url).match(/\/d\/([a-zA-Z0-9_-]+)/);
   return match ? `https://drive.google.com/file/d/${match[1]}/preview` : url;
+};
+
+const safeParse = (val) => {
+  if (typeof val === "object" && val !== null) return val;
+  if (typeof val === "string" && val.trim()) return JSON.parse(val);
+  return null;
 };
 
 // GET GSTIN DETAILS
@@ -354,12 +394,28 @@ router.post(
   async (req, res) => {
     let vendor;
     let branch;
+
     try {
+      if (!req.body) {
+        return res.json({
+          message: "Request body is empty (send as multipart/form-data)",
+          status: "error",
+          success: false,
+        });
+      }
+
       vendor = safeParse(req.body.vendor);
       branch = safeParse(req.body.branch);
-    } catch (_) {
+    } catch (parseErr) {
+      console.error("Failed to parse /addVendor payload:", {
+        error: parseErr.message,
+        vendorType: typeof req.body?.vendor,
+        branchType: typeof req.body?.branch,
+        vendorPreview: String(req.body?.vendor || "").slice(0, 200),
+        branchPreview: String(req.body?.branch || "").slice(0, 200),
+      });
       return res.json({
-        message: "Invalid JSON payload for vendor or branch",
+        message: `Invalid JSON payload for vendor or branch: ${parseErr.message}`,
         status: "error",
         success: false,
       });
@@ -393,14 +449,15 @@ router.post(
     branch.account_no = cleanText(branch.account_no);
     branch.bank_branch = cleanText(branch.bank_branch || branch.bankBranch);
 
-    // Optional: present when approving a pending Google Sheet request (e.g. "VR-EF94BD77-774")
+    // Optional: present when approving a Google Sheet request (e.g., "VR-EF94BD77-774")
+    // cleanStr turns "", "--", "N/A", null into null so manual adds aren't treated as portal requests
     const portalRegId =
-      cleanText(
+      cleanStr(
         vendor.portal_reg_id ||
           vendor.registration_id ||
           req.body.portal_reg_id ||
           req.body.registration_id
-      ).toUpperCase() || null;
+      )?.toUpperCase() || null;
 
     // Vendor validation
     const validation_vendor = new Validator(vendor, {
@@ -459,11 +516,14 @@ router.post(
       }
     }
 
-    const t1 = await invtDB.transaction();
-    const t2 = await invtOakterDB.transaction();
+    let t1;
+    let t2;
 
     try {
-      // Lock staged row when approving a portal request to prevent double approval
+      t1 = await invtDB.transaction();
+      t2 = await invtOakterDB.transaction();
+
+      // Lock staging row when approving a portal request to prevent double approval
       let stagedRequest = null;
       if (portalRegId) {
         const [reqRow] = await invtDB.query(
@@ -612,11 +672,14 @@ router.post(
       }
 
       const nowIST = moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
-      const documentName = Array.isArray(vendor.documentName)
-        ? cleanText(vendor.documentName[0]) || "--"
-        : cleanText(vendor.documentName) ||
-          cleanText(stagedRequest?.document_names) ||
-          "--";
+
+      // Handles [null], ["a.pdf", "b.pdf"], or "a.pdf"; falls back to staged sheet document_names
+      const docNamesFromPayload = Array.isArray(vendor.documentName)
+        ? vendor.documentName.map(cleanText).filter(Boolean).join(", ")
+        : cleanText(vendor.documentName);
+
+      const documentName =
+        docNamesFromPayload || cleanText(stagedRequest?.document_names) || "--";
 
       const vendorPayload = {
         term_day: parseInt(vendor.term_days, 10) || 30,
@@ -634,12 +697,13 @@ router.post(
         msme_activity:
           vendor.msme_status === "Y" ? vendor.msme_activity || "--" : "--",
         einvoice_status: vendor.eInvoice,
+        // Wrap in cleanDate(...) if ven_einvoice_date is a DATE column instead of VARCHAR
         einvoice_date:
           vendor.eInvoice === "Y"
             ? cleanText(vendor.dateOfApplicability) || "--"
             : "--",
-        // Change null to "--" only if msme_effective_from column is NOT NULL VARCHAR
-        msme_effective_from: cleanDate(vendor.msme_effective_from),
+        // Change null to "--" only if msme_effective_from is a NOT NULL VARCHAR column
+        msme_effective_from:vendor.msme_effective_from || "",
         documentName,
       };
 
