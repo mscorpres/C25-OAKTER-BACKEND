@@ -1460,7 +1460,7 @@ router.post("/addLogin", [auth.isAuthorized], async (req, res) => {
 router.post("/vendor-requests/webhook/google-sheet", async (req, res) => {
   try {
     const incomingSecret = String(req.headers["x-webhook-secret"] || "").trim();
-    const expectedSecret = String(process.env.GOOGLE_WEBHOOK_SECRET || "").trim();
+    const expectedSecret = String(process.env.NODE_WEBHOOK_SECRET || "").trim();
 
     if (!expectedSecret || !incomingSecret || incomingSecret !== expectedSecret) {
   const debug = {
