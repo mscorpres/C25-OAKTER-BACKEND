@@ -1463,13 +1463,31 @@ router.post("/vendor-requests/webhook/google-sheet", async (req, res) => {
     const expectedSecret = String(process.env.GOOGLE_WEBHOOK_SECRET || "").trim();
 
     if (!expectedSecret || !incomingSecret || incomingSecret !== expectedSecret) {
-      return res.status(401).json({
-        success: false,
-        status: "error",
-        code: 401,
-        message: "Unauthorized webhook request",
-      });
-    }
+  const debug = {
+    hasExpected: Boolean(expectedSecret),
+    expectedLen: expectedSecret.length,
+    hasIncoming: Boolean(incomingSecret),
+    incomingLen: incomingSecret.length,
+    match: incomingSecret === expectedSecret,
+    hasSecretHeader: Object.prototype.hasOwnProperty.call(
+      req.headers,
+      "x-webhook-secret"
+    ),
+    matchingEnvKeys: Object.keys(process.env).filter(
+      (k) => k.includes("WEBHOOK") || k.includes("GOOGLE")
+    ),
+  };
+
+  console.log("WEBHOOK 401 DEBUG:", debug);
+
+  return res.status(401).json({
+    success: false,
+    status: "error",
+    code: 401,
+    message: "Unauthorized webhook request",
+    debug, // Temporary: remove after fixing
+  });
+}
 
     const v = normalizeGoogleSheetVendor(req.body);
     if (!v.company_name || !v.registration_id) {
