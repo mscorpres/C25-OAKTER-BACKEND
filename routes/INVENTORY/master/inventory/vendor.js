@@ -30,6 +30,14 @@ function getRandomCode(min, max) {
 }
 //
 
+const cleanText = (val) =>
+  val === undefined || val === null ? "" : String(val).replace(/\s+/g, " ").trim();
+
+const cleanNumStr = (val) => {
+  const s = cleanStr(val);
+  return s ? s.replace(/\.0+$/, "") : null;
+};
+
 // Ensure folder exists or create it
 const uploadFolder = path.join(__dirname, "./../../../../uploads/vendorDoc");
 if (!fs.existsSync(uploadFolder)) {
@@ -54,6 +62,14 @@ const upload = multer({
 }); // 5MB
 
 
+// Converts Google Drive open?id=... link to an embeddable /preview URL
+const toDrivePreviewUrl = (url) => {
+  if (!url) return null;
+  const match =
+    String(url).match(/[?&]id=([a-zA-Z0-9_-]+)/) ||
+    String(url).match(/\/d\/([a-zA-Z0-9_-]+)/);
+  return match ? `https://drive.google.com/file/d/${match[1]}/preview` : url;
+};
 
 // GET GSTIN DETAILS
 router.get("/check/gstin/details", [auth.isAuthorized], async (req, res) => {
@@ -76,14 +92,315 @@ router.get("/check/gstin/details", [auth.isAuthorized], async (req, res) => {
   return res.json(result);
 });
 
+//old one 
+// router.post(
+//   "/addVendor",
+//   [auth.isAuthorized, upload.array("file")],
+//   async (req, res) => {
+//     const vendor = JSON.parse(req.body.vendor);
+//     const branch = JSON.parse(req.body.branch)
+//     // console.log("Branchs", branch);
 
+//     // Vendor validation
+//     const validation_vendor = new Validator(vendor, {
+//       vendorname: "required",
+//       panno: "required",
+//       eInvoice: "required",
+//     });
+//     if (validation_vendor.fails()) {
+//       return res.json({
+//         message: helper.firstErrorValidatorjs(validation_vendor),
+//         status: "error",
+//         success: false,
+//       });
+//     }
+
+//     // Branch validation
+//     const validation_branch = new Validator(branch, {
+//       branch: "required",
+//       state: "required",
+//       city: "required",
+//       address: "required",
+//       pincode: "required",
+//       mobile: "required",
+//       gstin: "required",
+//     });
+//     if (validation_branch.fails()) {
+//       return res.json({
+//         message: helper.firstErrorValidatorjs(validation_branch),
+//         status: "error",
+//         success: false,
+//       });
+//     }
+
+//     // MSME validation
+//     if (vendor.msme_status === "Y") {
+//       const validation_msme = new Validator(vendor, {
+//         msme_year: "required",
+//         msme_id: "required",
+//         msme_type: "required",
+//         msme_activity: "required",
+//       });
+//       if (validation_msme.fails()) {
+//         return res.json({
+//           message: helper.firstErrorValidatorjs(validation_msme),
+//           status: "error",
+//           success: false,
+//         });
+//       }
+
+//       if (!/^UDYAM-[A-Z]{2}-\d{2}-\d{7}$/.test(vendor.msme_id)) {
+//         return res.json({
+//           message: "MSME number is not valid",
+//           status: "error",
+//           success: false,
+//         });
+//       }
+//     }
+
+//     const t1 = await invtDB.transaction();
+//     const t2 = await invtOakterDB.transaction();
+
+//     try {
+//       const filename = req?.file?.filename ?? "--";
+//       // const filename = req.files?.[0]?.filename ?? "--";
+
+//       // Generate vendor registration code (vendor is inserted into both DBs,
+//       // so the code must be free in both)
+//       const lastVendorSQL =
+//         "SELECT `ven_register_id` FROM `ven_basic_detail` ORDER BY `ID` DESC LIMIT 1 FOR UPDATE";
+//       const [lastVendor1, lastVendor2] = await Promise.all([
+//         invtDB.query(lastVendorSQL, { type: invtDB.QueryTypes.SELECT, transaction: t1 }),
+//         invtOakterDB.query(lastVendorSQL, { type: invtOakterDB.QueryTypes.SELECT, transaction: t2 }),
+//       ]);
+
+//       let registrationCode;
+//       const lastIds = [...lastVendor1, ...lastVendor2].map((v) => v.ven_register_id);
+//       if (lastIds.length > 0) {
+//         const strings = lastIds[0].replace(/[0-9]/g, "");
+//         const maxNum = Math.max(
+//           ...lastIds.map((id) => parseInt(id.replace(/[^0-9]/g, "")) || 0)
+//         );
+//         let digits = (maxNum + 1).toString();
+//         if (digits.length < 4) digits = ("000" + digits).substr(-4);
+//         registrationCode = strings + digits;
+//       } else {
+//         registrationCode = "VEN0001";
+//       }
+
+//       // Check state code
+//       const stateCheck = await invtDB.query(
+//         "SELECT * FROM `state_code` WHERE `state_code` = :statecode",
+//         {
+//           replacements: { statecode: branch.state },
+//           type: invtDB.QueryTypes.SELECT,
+//           transaction: t1,
+//         }
+//       );
+//       if (stateCheck.length === 0) {
+//         await Promise.all([t1.rollback(), t2.rollback()]);
+//         return res.json({
+//           message: "State code not found",
+//           status: "error",
+//           code: 404,
+//           success: false,
+//         });
+//       }
+
+//       // Check duplicates in both DBs
+//       const dupCheck = (sql, replacements) =>
+//         Promise.all([
+//           invtDB.query(sql, { replacements, type: invtDB.QueryTypes.SELECT, transaction: t1 }),
+//           invtOakterDB.query(sql, { replacements, type: invtOakterDB.QueryTypes.SELECT, transaction: t2 }),
+//         ]).then(([a, b]) => [...a, ...b]);
+
+//       const [panCheck, nameCheck, regCheck] = await Promise.all([
+//         dupCheck("SELECT ven_register_id FROM ven_basic_detail WHERE ven_pan_no = :pan", { pan: vendor.panno }),
+//         dupCheck("SELECT ven_register_id FROM ven_basic_detail WHERE ven_name = :name", { name: vendor.vendorname }),
+//         dupCheck("SELECT ven_register_id FROM ven_basic_detail WHERE ven_register_id = :reg", { reg: registrationCode }),
+//       ]);
+
+//       if (panCheck.length > 0 || nameCheck.length > 0 || regCheck.length > 0) {
+//         await Promise.all([t1.rollback(), t2.rollback()]);
+//         let errorMsg =
+//           panCheck.length > 0
+//             ? "PAN No is already exists"
+//             : nameCheck.length > 0
+//               ? "Vendor name is already exists"
+//               : "Alloting vendor code is already exists";
+//         return res.json({ message: errorMsg, status: "error", success: false });
+//       }
+
+//       // Prepare payloads
+//       const vendorPayload = {
+//         term_day: vendor.term_days || 30,
+//         name: vendor.vendorname,
+//         pan: vendor.panno,
+//         cin: vendor?.cinno || "--",
+//         fulldate: moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss"),
+//         vendor_id: registrationCode,
+//         vendor_file: filename,
+//         msme_status: vendor.msme_status,
+//         msme_year: vendor.msme_year || "--",
+//         msme_id: vendor.msme_id || "--",
+//         msme_type: vendor.msme_type || "--",
+//         msme_activity: vendor.msme_activity || "--",
+//         einvoice_status: vendor.eInvoice,
+//         einvoice_date:
+//           vendor.eInvoice === "Y" ? vendor.dateOfApplicability : "--",
+//         // bankName: branch.bank_name || "--",
+//         // bankIfsc: branch.ifs_code || "--",
+//         // bankBranch: branch.branch || "--",
+//         // bankAccountNo: branch.account_no || "--",
+//         // bankTransactionType: branch.transaction_type || "--",
+//         // vendorCurrency: branch.ledger_currency || "--",
+//         msme_effective_from: moment(vendor.msme_effective_from, "DD-MM-YYYY").format("YYYY-MM-DD"),
+//         documentName: vendor.documentName?.[0] || "--"
+//       };
+
+//       const insertVendorSQL = `
+//       INSERT INTO ven_basic_detail
+//       (ven_einvoice_status, ven_einvoice_date, ven_terms_day, ven_name, ven_pan_no, ven_cin_no, insert_full_date, ven_register_id, vendor_file, ven_msme_status, ven_msme_year, ven_msme_id, ven_msme_type, ven_msme_activity, msme_effective_from,	documentName)
+//       VALUES (:einvoice_status, :einvoice_date, :term_day, :name, :pan, :cin, :fulldate, :vendor_id, :vendor_file, :msme_status, :msme_year, :msme_id, :msme_type, :msme_activity, :msme_effective_from, :documentName)
+//     `;
+
+//       const addressPayload = {
+//         addressid: "SIV" + getRandomCode(999999999, 100000000),
+//         label: branch.branch,
+//         state: branch.state,
+//         city: branch.city,
+//         address: branch.address,
+//         pincode: branch.pincode,
+//         fax: branch?.fax || "--",
+//         email: branch.email ?? "n/a",
+//         mobile: branch.mobile,
+//         vendor_id: registrationCode,
+//         insertdt: moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss"),
+//         insertby: req.logedINUser,
+//         gst: branch.gstin,
+//         bankName: branch.bank_name || "--",
+//         bankIfsc: branch.ifs_code || "--",
+//         bankBranch: branch.branch || "--",
+//         bankAccountNo: branch.account_no || "--",
+//         bankTransactionType: branch.transaction_type || "--",
+//         vendorCurrency: branch.ledger_currency || "--",
+//       };
+
+//       const insertAddressSQL = `
+//       INSERT INTO ven_address_detail
+//       (ven_address_id, ven_add_label, ven_state, ven_city, ven_address, ven_pincode, ven_fax, ven_email, ven_mobile, ven_id, ven_insert_dt, ven_insert_by, ven_add_gst,ven_bank_name, ven_bank_ifsc, ven_bank_ac, ven_bank_tt, ven_bank_branch, ven_transaction_cur)
+//       VALUES (:addressid, :label, :state, :city, :address, :pincode, :fax, :email, :mobile, :vendor_id, :insertdt, :insertby, :gst, :bankName, :bankIfsc, :bankAccountNo, :bankTransactionType, :bankBranch, :vendorCurrency)
+//     `;
+
+//       // Insert vendor and branch into both DBs
+//       await Promise.all([
+//         invtDB.query(insertVendorSQL, {
+//           replacements: vendorPayload,
+//           transaction: t1,
+//           type: invtDB.QueryTypes.INSERT,
+//         }),
+//         invtDB.query(insertAddressSQL, {
+//           replacements: addressPayload,
+//           transaction: t1,
+//           type: invtDB.QueryTypes.INSERT,
+//         }),
+//         invtOakterDB.query(insertVendorSQL, {
+//           replacements: vendorPayload,
+//           transaction: t2,
+//           type: invtOakterDB.QueryTypes.INSERT,
+//         }),
+//         invtOakterDB.query(insertAddressSQL, {
+//           replacements: addressPayload,
+//           transaction: t2,
+//           type: invtOakterDB.QueryTypes.INSERT,
+//         }),
+//       ]);
+
+//       await Promise.all([t1.commit(), t2.commit()]);
+
+//       return res.json({
+//         message: `Vendor with branch added successfully..<br/> RegID: #${registrationCode}`,
+//         status: "success",
+//         success: true,
+//         code: 200,
+//       });
+//     } catch (err) {
+//       console.error("Error in /addVendor:", err);
+//       await Promise.all([t1.rollback(), t2.rollback()]);
+//       return res.json({
+//         code: 500,
+//         // Sequelize unique/validation errors only say "Validation error"; surface the real SQL message
+//         message:
+//           err.parent?.sqlMessage ||
+//           err.errors?.[0]?.message ||
+//           err.message ||
+//           "Something went wrong",
+//         status: "error",
+//         success: false,
+//       });
+//     }
+//   }
+// );
+
+
+
+// ============================================================
+// API 5: Add Vendor Manually OR Approve Pending VR-... Request
+// POST /vendor/addVendor
+// ============================================================
 router.post(
   "/addVendor",
   [auth.isAuthorized, upload.array("file")],
   async (req, res) => {
-    const vendor = JSON.parse(req.body.vendor);
-    const branch = JSON.parse(req.body.branch)
-    // console.log("Branchs", branch);
+    let vendor;
+    let branch;
+    try {
+      vendor = safeParse(req.body.vendor);
+      branch = safeParse(req.body.branch);
+    } catch (_) {
+      return res.json({
+        message: "Invalid JSON payload for vendor or branch",
+        status: "error",
+        success: false,
+      });
+    }
+
+    if (!vendor || !branch) {
+      return res.json({
+        message: "vendor and branch payloads are required",
+        status: "error",
+        success: false,
+      });
+    }
+
+    // Normalize fields before validation & duplicate checks
+    vendor.vendorname = cleanText(vendor.vendorname);
+    vendor.panno = cleanText(vendor.panno).toUpperCase();
+    vendor.cinno = cleanText(vendor.cinno).toUpperCase();
+    vendor.msme_status = cleanText(vendor.msme_status).toUpperCase() || "N";
+    vendor.msme_id = cleanText(vendor.msme_id).toUpperCase();
+    vendor.eInvoice = cleanText(vendor.eInvoice).toUpperCase() || "N";
+
+    branch.branch = cleanText(branch.branch);
+    branch.state = cleanText(branch.state);
+    branch.city = cleanText(branch.city);
+    branch.address = cleanText(branch.address);
+    branch.pincode = cleanText(branch.pincode);
+    branch.mobile = cleanText(branch.mobile);
+    branch.gstin = cleanText(branch.gstin).toUpperCase();
+    branch.email = cleanText(branch.email).toLowerCase();
+    branch.ifs_code = cleanText(branch.ifs_code).toUpperCase();
+    branch.account_no = cleanText(branch.account_no);
+    branch.bank_branch = cleanText(branch.bank_branch || branch.bankBranch);
+
+    // Optional: present when approving a pending Google Sheet request (e.g. "VR-EF94BD77-774")
+    const portalRegId =
+      cleanText(
+        vendor.portal_reg_id ||
+          vendor.registration_id ||
+          req.body.portal_reg_id ||
+          req.body.registration_id
+      ).toUpperCase() || null;
 
     // Vendor validation
     const validation_vendor = new Validator(vendor, {
@@ -146,28 +463,77 @@ router.post(
     const t2 = await invtOakterDB.transaction();
 
     try {
-      const filename = req?.file?.filename ?? "--";
-      // const filename = req.files?.[0]?.filename ?? "--";
+      // Lock staged row when approving a portal request to prevent double approval
+      let stagedRequest = null;
+      if (portalRegId) {
+        const [reqRow] = await invtDB.query(
+          `SELECT registration_id, status, document_names
+           FROM vendor_registration_requests
+           WHERE registration_id = :portalRegId
+           FOR UPDATE`,
+          {
+            replacements: { portalRegId },
+            type: invtDB.QueryTypes.SELECT,
+            transaction: t1,
+          }
+        );
 
-      // Generate vendor registration code (vendor is inserted into both DBs,
-      // so the code must be free in both)
+        if (!reqRow) {
+          await Promise.all([safeRollback(t1), safeRollback(t2)]);
+          return res.json({
+            message: `Pending vendor request ${portalRegId} not found`,
+            status: "error",
+            code: 404,
+            success: false,
+          });
+        }
+
+        if (reqRow.status !== "PENDING") {
+          await Promise.all([safeRollback(t1), safeRollback(t2)]);
+          return res.json({
+            message: `Vendor request ${portalRegId} is already ${reqRow.status}`,
+            status: "error",
+            code: 409,
+            success: false,
+          });
+        }
+
+        stagedRequest = reqRow;
+      }
+
+      // upload.array("file") populates req.files (not req.file)
+      const filename =
+        Array.isArray(req.files) && req.files.length > 0
+          ? req.files[0].filename
+          : cleanText(vendor.vendor_file) || "--";
+
+      // Generate next live vendor code free in both DBs (strictly VENxxxx format)
       const lastVendorSQL =
         "SELECT `ven_register_id` FROM `ven_basic_detail` ORDER BY `ID` DESC LIMIT 1 FOR UPDATE";
       const [lastVendor1, lastVendor2] = await Promise.all([
-        invtDB.query(lastVendorSQL, { type: invtDB.QueryTypes.SELECT, transaction: t1 }),
-        invtOakterDB.query(lastVendorSQL, { type: invtOakterDB.QueryTypes.SELECT, transaction: t2 }),
+        invtDB.query(lastVendorSQL, {
+          type: invtDB.QueryTypes.SELECT,
+          transaction: t1,
+        }),
+        invtOakterDB.query(lastVendorSQL, {
+          type: invtOakterDB.QueryTypes.SELECT,
+          transaction: t2,
+        }),
       ]);
 
       let registrationCode;
-      const lastIds = [...lastVendor1, ...lastVendor2].map((v) => v.ven_register_id);
+      const lastIds = [...lastVendor1, ...lastVendor2]
+        .map((v) => v.ven_register_id)
+        .filter(Boolean);
+
       if (lastIds.length > 0) {
-        const strings = lastIds[0].replace(/[0-9]/g, "");
+        const prefix = lastIds[0].replace(/[0-9]/g, "") || "VEN";
         const maxNum = Math.max(
-          ...lastIds.map((id) => parseInt(id.replace(/[^0-9]/g, "")) || 0)
+          ...lastIds.map((id) => parseInt(id.replace(/[^0-9]/g, ""), 10) || 0)
         );
         let digits = (maxNum + 1).toString();
-        if (digits.length < 4) digits = ("000" + digits).substr(-4);
-        registrationCode = strings + digits;
+        if (digits.length < 4) digits = ("000" + digits).slice(-4);
+        registrationCode = prefix + digits;
       } else {
         registrationCode = "VEN0001";
       }
@@ -182,7 +548,7 @@ router.post(
         }
       );
       if (stateCheck.length === 0) {
-        await Promise.all([t1.rollback(), t2.rollback()]);
+        await Promise.all([safeRollback(t1), safeRollback(t2)]);
         return res.json({
           message: "State code not found",
           status: "error",
@@ -194,59 +560,94 @@ router.post(
       // Check duplicates in both DBs
       const dupCheck = (sql, replacements) =>
         Promise.all([
-          invtDB.query(sql, { replacements, type: invtDB.QueryTypes.SELECT, transaction: t1 }),
-          invtOakterDB.query(sql, { replacements, type: invtOakterDB.QueryTypes.SELECT, transaction: t2 }),
+          invtDB.query(sql, {
+            replacements,
+            type: invtDB.QueryTypes.SELECT,
+            transaction: t1,
+          }),
+          invtOakterDB.query(sql, {
+            replacements,
+            type: invtOakterDB.QueryTypes.SELECT,
+            transaction: t2,
+          }),
         ]).then(([a, b]) => [...a, ...b]);
 
-      const [panCheck, nameCheck, regCheck] = await Promise.all([
-        dupCheck("SELECT ven_register_id FROM ven_basic_detail WHERE ven_pan_no = :pan", { pan: vendor.panno }),
-        dupCheck("SELECT ven_register_id FROM ven_basic_detail WHERE ven_name = :name", { name: vendor.vendorname }),
-        dupCheck("SELECT ven_register_id FROM ven_basic_detail WHERE ven_register_id = :reg", { reg: registrationCode }),
+      const [panCheck, nameCheck, regCheck, portalCheck] = await Promise.all([
+        dupCheck(
+          "SELECT ven_register_id FROM ven_basic_detail WHERE ven_pan_no = :pan",
+          { pan: vendor.panno }
+        ),
+        dupCheck(
+          "SELECT ven_register_id FROM ven_basic_detail WHERE ven_name = :name",
+          { name: vendor.vendorname }
+        ),
+        dupCheck(
+          "SELECT ven_register_id FROM ven_basic_detail WHERE ven_register_id = :reg",
+          { reg: registrationCode }
+        ),
+        stagedRequest
+          ? dupCheck(
+              "SELECT ven_register_id FROM ven_basic_detail WHERE ven_portal_reg_id = :portalRegId",
+              { portalRegId: stagedRequest.registration_id }
+            )
+          : Promise.resolve([]),
       ]);
 
-      if (panCheck.length > 0 || nameCheck.length > 0 || regCheck.length > 0) {
-        await Promise.all([t1.rollback(), t2.rollback()]);
-        let errorMsg =
-          panCheck.length > 0
-            ? "PAN No is already exists"
-            : nameCheck.length > 0
-              ? "Vendor name is already exists"
-              : "Alloting vendor code is already exists";
+      if (
+        panCheck.length > 0 ||
+        nameCheck.length > 0 ||
+        regCheck.length > 0 ||
+        portalCheck.length > 0
+      ) {
+        await Promise.all([safeRollback(t1), safeRollback(t2)]);
+        const errorMsg =
+          portalCheck.length > 0
+            ? `Portal request ${stagedRequest.registration_id} is already added`
+            : panCheck.length > 0
+              ? "PAN No is already exists"
+              : nameCheck.length > 0
+                ? "Vendor name is already exists"
+                : "Alloting vendor code is already exists";
         return res.json({ message: errorMsg, status: "error", success: false });
       }
 
-      // Prepare payloads
+      const nowIST = moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
+      const documentName = Array.isArray(vendor.documentName)
+        ? cleanText(vendor.documentName[0]) || "--"
+        : cleanText(vendor.documentName) ||
+          cleanText(stagedRequest?.document_names) ||
+          "--";
+
       const vendorPayload = {
-        term_day: vendor.term_days || 30,
+        term_day: parseInt(vendor.term_days, 10) || 30,
         name: vendor.vendorname,
         pan: vendor.panno,
-        cin: vendor?.cinno || "--",
-        fulldate: moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss"),
-        vendor_id: registrationCode,
+        cin: vendor.cinno || "--",
+        fulldate: nowIST,
+        vendor_id: registrationCode, // VENxxxx -> ven_register_id
+        portal_reg_id: stagedRequest?.registration_id || null, // VR-... -> ven_portal_reg_id
         vendor_file: filename,
         msme_status: vendor.msme_status,
-        msme_year: vendor.msme_year || "--",
-        msme_id: vendor.msme_id || "--",
-        msme_type: vendor.msme_type || "--",
-        msme_activity: vendor.msme_activity || "--",
+        msme_year: vendor.msme_status === "Y" ? vendor.msme_year || "--" : "--",
+        msme_id: vendor.msme_status === "Y" ? vendor.msme_id || "--" : "--",
+        msme_type: vendor.msme_status === "Y" ? vendor.msme_type || "--" : "--",
+        msme_activity:
+          vendor.msme_status === "Y" ? vendor.msme_activity || "--" : "--",
         einvoice_status: vendor.eInvoice,
         einvoice_date:
-          vendor.eInvoice === "Y" ? vendor.dateOfApplicability : "--",
-        // bankName: branch.bank_name || "--",
-        // bankIfsc: branch.ifs_code || "--",
-        // bankBranch: branch.branch || "--",
-        // bankAccountNo: branch.account_no || "--",
-        // bankTransactionType: branch.transaction_type || "--",
-        // vendorCurrency: branch.ledger_currency || "--",
-        msme_effective_from: moment(vendor.msme_effective_from, "DD-MM-YYYY").format("YYYY-MM-DD"),
-        documentName: vendor.documentName?.[0] || "--"
+          vendor.eInvoice === "Y"
+            ? cleanText(vendor.dateOfApplicability) || "--"
+            : "--",
+        // Change null to "--" only if msme_effective_from column is NOT NULL VARCHAR
+        msme_effective_from: cleanDate(vendor.msme_effective_from),
+        documentName,
       };
 
       const insertVendorSQL = `
-      INSERT INTO ven_basic_detail
-      (ven_einvoice_status, ven_einvoice_date, ven_terms_day, ven_name, ven_pan_no, ven_cin_no, insert_full_date, ven_register_id, vendor_file, ven_msme_status, ven_msme_year, ven_msme_id, ven_msme_type, ven_msme_activity, msme_effective_from,	documentName)
-      VALUES (:einvoice_status, :einvoice_date, :term_day, :name, :pan, :cin, :fulldate, :vendor_id, :vendor_file, :msme_status, :msme_year, :msme_id, :msme_type, :msme_activity, :msme_effective_from, :documentName)
-    `;
+        INSERT INTO ven_basic_detail
+        (ven_einvoice_status, ven_einvoice_date, ven_terms_day, ven_name, ven_pan_no, ven_cin_no, insert_full_date, ven_register_id, ven_portal_reg_id, vendor_file, ven_msme_status, ven_msme_year, ven_msme_id, ven_msme_type, ven_msme_activity, msme_effective_from, documentName)
+        VALUES (:einvoice_status, :einvoice_date, :term_day, :name, :pan, :cin, :fulldate, :vendor_id, :portal_reg_id, :vendor_file, :msme_status, :msme_year, :msme_id, :msme_type, :msme_activity, :msme_effective_from, :documentName)
+      `;
 
       const addressPayload = {
         addressid: "SIV" + getRandomCode(999999999, 100000000),
@@ -255,28 +656,28 @@ router.post(
         city: branch.city,
         address: branch.address,
         pincode: branch.pincode,
-        fax: branch?.fax || "--",
-        email: branch.email ?? "n/a",
+        fax: cleanText(branch.fax) || "--",
+        email: branch.email || "n/a",
         mobile: branch.mobile,
         vendor_id: registrationCode,
-        insertdt: moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss"),
+        insertdt: nowIST,
         insertby: req.logedINUser,
         gst: branch.gstin,
-        bankName: branch.bank_name || "--",
+        bankName: cleanText(branch.bank_name) || "--",
         bankIfsc: branch.ifs_code || "--",
-        bankBranch: branch.branch || "--",
+        bankBranch: branch.bank_branch || "--",
         bankAccountNo: branch.account_no || "--",
-        bankTransactionType: branch.transaction_type || "--",
-        vendorCurrency: branch.ledger_currency || "--",
+        bankTransactionType: cleanText(branch.transaction_type) || "--",
+        vendorCurrency: cleanText(branch.ledger_currency) || "--",
       };
 
       const insertAddressSQL = `
-      INSERT INTO ven_address_detail
-      (ven_address_id, ven_add_label, ven_state, ven_city, ven_address, ven_pincode, ven_fax, ven_email, ven_mobile, ven_id, ven_insert_dt, ven_insert_by, ven_add_gst,ven_bank_name, ven_bank_ifsc, ven_bank_ac, ven_bank_tt, ven_bank_branch, ven_transaction_cur)
-      VALUES (:addressid, :label, :state, :city, :address, :pincode, :fax, :email, :mobile, :vendor_id, :insertdt, :insertby, :gst, :bankName, :bankIfsc, :bankAccountNo, :bankTransactionType, :bankBranch, :vendorCurrency)
-    `;
+        INSERT INTO ven_address_detail
+        (ven_address_id, ven_add_label, ven_state, ven_city, ven_address, ven_pincode, ven_fax, ven_email, ven_mobile, ven_id, ven_insert_dt, ven_insert_by, ven_add_gst, ven_bank_name, ven_bank_ifsc, ven_bank_ac, ven_bank_tt, ven_bank_branch, ven_transaction_cur)
+        VALUES (:addressid, :label, :state, :city, :address, :pincode, :fax, :email, :mobile, :vendor_id, :insertdt, :insertby, :gst, :bankName, :bankIfsc, :bankAccountNo, :bankTransactionType, :bankBranch, :vendorCurrency)
+      `;
 
-      // Insert vendor and branch into both DBs
+      // Insert vendor & branch into both live DBs
       await Promise.all([
         invtDB.query(insertVendorSQL, {
           replacements: vendorPayload,
@@ -300,6 +701,28 @@ router.post(
         }),
       ]);
 
+      // Flip staging row to APPROVED inside the same invtDB transaction
+      if (stagedRequest) {
+        await invtDB.query(
+          `UPDATE vendor_registration_requests
+           SET status = 'APPROVED',
+               approved_vendor_id = :regCode,
+               reviewed_by = :reviewedBy,
+               reviewed_at = :reviewedAt
+           WHERE registration_id = :portalRegId`,
+          {
+            replacements: {
+              regCode: registrationCode,
+              reviewedBy: req.logedINUser,
+              reviewedAt: nowIST,
+              portalRegId: stagedRequest.registration_id,
+            },
+            transaction: t1,
+            type: invtDB.QueryTypes.UPDATE,
+          }
+        );
+      }
+
       await Promise.all([t1.commit(), t2.commit()]);
 
       return res.json({
@@ -307,13 +730,15 @@ router.post(
         status: "success",
         success: true,
         code: 200,
+        vendor_id: registrationCode,
+        portal_reg_id: stagedRequest?.registration_id || null,
+        request_approved: Boolean(stagedRequest),
       });
     } catch (err) {
       console.error("Error in /addVendor:", err);
-      await Promise.all([t1.rollback(), t2.rollback()]);
+      await Promise.all([safeRollback(t1), safeRollback(t2)]);
       return res.json({
         code: 500,
-        // Sequelize unique/validation errors only say "Validation error"; surface the real SQL message
         message:
           err.parent?.sqlMessage ||
           err.errors?.[0]?.message ||
@@ -1558,7 +1983,7 @@ router.post("/vendor-requests/webhook/google-sheet", async (req, res) => {
 // API 2: List Pending / Approved / Rejected Vendors + Counts
 // GET /vendor-requests?status=PENDING&search=&page=1&limit=20
 // ============================================================
-router.get("/vendor-requests", [auth.isAuthorized], async (req, res) => {
+router.get("/vendor-requests", async (req, res) => {
   try {
     const rawStatus = String(req.query.status || "PENDING").toUpperCase();
     const allowedStatuses = ["PENDING", "APPROVED", "REJECTED", "ALL"];
@@ -1579,7 +2004,7 @@ router.get("/vendor-requests", [auth.isAuthorized], async (req, res) => {
 
     if (search) {
       where.push(
-        "(company_name LIKE :search OR registration_id LIKE :search OR gst_no LIKE :search OR pan_number LIKE :search OR reference_person LIKE :search)"
+        "(company_name LIKE :search OR registration_id LIKE :search OR gst_no LIKE :search OR pan_number LIKE :search OR contact_person_name LIKE :search)"
       );
       replacements.search = `%${search}%`;
     }
@@ -1589,11 +2014,16 @@ router.get("/vendor-requests", [auth.isAuthorized], async (req, res) => {
     const [rows, totalResult, countRows] = await Promise.all([
       invtDB.query(
         `SELECT
-           id, registration_id, status, source, submitted_at,
-           company_name, gst_no, pan_number, city, state_ut,
-           contact_person_name, contact_no, email_id,
-           reference_person, approved_vendor_id, rejection_reason,
-           reviewed_by, reviewed_at
+           registration_id,
+           status,
+           source,
+           submitted_at,
+           company_name,
+           gst_no,
+           pan_number,
+           city,
+           state_ut,
+           contact_person_name
          FROM vendor_registration_requests
          ${whereSQL}
          ORDER BY submitted_at DESC, id DESC
@@ -1645,21 +2075,22 @@ router.get("/vendor-requests", [auth.isAuthorized], async (req, res) => {
 // API 3: Get Single Request Details (Mapped to /addVendor keys)
 // GET /vendor-requests/:id
 // ============================================================
-router.get("/vendor-requests/:id", [auth.isAuthorized], async (req, res) => {
+router.get("/vendor-requests/:id", async (req, res) => {
   try {
-    if (!/^\d+$/.test(req.params.id)) {
+    const registrationId = cleanText(req.params.id).toUpperCase();
+    if (!registrationId) {
       return res.json({
         success: false,
         status: "error",
         code: 400,
-        message: "Invalid request id",
+        message: "registration_id is required",
       });
     }
 
     const [row] = await invtDB.query(
-      `SELECT * FROM vendor_registration_requests WHERE id = :id`,
+      `SELECT * FROM vendor_registration_requests WHERE registration_id = :registration_id`,
       {
-        replacements: { id: Number(req.params.id) },
+        replacements: { registration_id: registrationId },
         type: invtDB.QueryTypes.SELECT,
       }
     );
@@ -1673,7 +2104,7 @@ router.get("/vendor-requests/:id", [auth.isAuthorized], async (req, res) => {
       });
     }
 
-    // Duplicate check against BOTH live DBs (skip empty/null values to avoid false matches)
+    // Duplicate check in both live DBs before clicking Add Vendor
     const dupConds = [];
     const dupParams = {};
     if (row.pan_number) {
@@ -1695,13 +2126,13 @@ router.get("/vendor-requests/:id", [auth.isAuthorized], async (req, res) => {
         invtOakterDB.query(dupSQL, { replacements: dupParams, type: invtOakterDB.QueryTypes.SELECT }),
       ]);
       duplicates = [
-        ...dup1.map((d) => ({ ...d, db: "invtDB" })),
-        ...dup2.map((d) => ({ ...d, db: "invtOakterDB" })),
+        ...dup1.map((d) => ({ ...d })),
+        ...dup2.map((d) => ({ ...d })),
       ];
     }
 
-    // First 2 digits of GSTIN = GST state code (e.g., "07", "08", "09")
-    // Strip leading zero if your state_code table stores "7", "8", "9"
+    // First 2 digits of GSTIN = GST state code (e.g., "09" for Uttar Pradesh)
+    // Strip leading zero if your state_code table stores unpadded values ("7", "8", "9")
     const gstStateCode =
       row.gst_no && /^\d{2}/.test(row.gst_no) ? row.gst_no.slice(0, 2) : "";
 
@@ -1714,68 +2145,48 @@ router.get("/vendor-requests/:id", [auth.isAuthorized], async (req, res) => {
         matched_vendors: duplicates,
       },
       data: {
-        request_id: row.id,
         registration_id: row.registration_id,
-        queue_status: row.status,
-        submitted_at: row.submitted_at,
-        reference_person: row.reference_person || "",
-        approved_vendor_id: row.approved_vendor_id || null,
-        rejection_reason: row.rejection_reason || null,
+        status: row.status,
 
-        // Direct match for req.body.vendor in POST /addVendor
+        // Matches req.body.vendor in POST /addVendor
         vendor: {
-          request_id: row.id,
+          registration_id: row.registration_id, // Send back to /addVendor to mark APPROVED
           vendorname: row.company_name || "",
           panno: row.pan_number || "",
           cinno: row.cin_number || "",
           term_days: row.payment_terms_days || 30,
-          eInvoice: row.einvoice_applicable ? "Y" : "N",
-          // Format to DD-MM-YYYY on frontend if your date picker expects it
-          dateOfApplicability: row.einvoice_applicable_date || "",
           msme_status: row.msme_registered ? "Y" : "N",
           msme_year: row.msme_year || "",
           msme_id: row.udyam_reg_no || "",
           msme_type: row.enterprise_type || "",
           msme_activity: row.major_activity || "",
-          msme_effective_from: "", // Not in sheet; reviewer fills if required
+          msme_effective_from: "", // Not in sheet; reviewer fills if needed
+          eInvoice: row.einvoice_applicable ? "Y" : "N",
+          dateOfApplicability: row.einvoice_applicable_date || "",
           documentName: row.document_names || "",
         },
 
-        // Direct match for req.body.branch in POST /addVendor
+        // Matches req.body.branch in POST /addVendor
         branch: {
+          email: row.email_id || "",
+          mobile: row.contact_no || "",
+          fax: row.fax_no || "",
+          gstin: row.gst_no || "",
           branch: row.branch_name || "",
           state: gstStateCode,
           state_name: row.state_ut || "",
           city: row.city || "",
-          address: row.business_address || "",
           pincode: row.pin_code || "",
-          mobile: row.contact_no || "",
-          fax: row.fax_no || "",
-          email: row.email_id || "",
-          gstin: row.gst_no || "",
+          address: row.business_address || "",
+          transaction_type: row.payment_mode || "",
+          account_no: row.bank_account_no || "",
+          ifs_code: row.ifsc_code || "",
           bank_name: row.bank_name || "",
           bank_branch: row.bank_branch || "",
-          ifs_code: row.ifsc_code || "",
-          account_no: row.bank_account_no || "",
-          transaction_type: row.payment_mode || "",
           ledger_currency: row.currency_of_ledger || "INR",
         },
 
-        // Extra metadata from sheet for reviewer inspection
-        extra: {
-          business_type: row.business_type || "",
-          commencement_date: row.commencement_date || "",
-          contact_person_name: row.contact_person_name || "",
-          designation: row.designation || "",
-          alt_contact_no: row.alt_contact_no || "",
-          alt_email_id: row.alt_email_id || "",
-          bank_account_name: row.bank_account_name || "",
-          account_type: row.account_type || "",
-          bank_branch_address: row.bank_branch_address || "",
-          authorised_signatory: row.authorised_signatory || "",
-          declaration_accepted: Boolean(row.declaration_accepted),
-        },
-
+        // Uploaded document links from the sheet for viewing under Upload Document
         attachments: {
           pan: {
             url: row.pan_attachment_url,
