@@ -2204,10 +2204,7 @@ router.get("/vendor-requests/:id",[auth.isAuthorized], async (req, res) => {
       success: true,
       status: "success",
       code: 200,
-      warnings: {
-        possible_duplicate: duplicates.length > 0,
-        matched_vendors: duplicates,
-      },
+     
       data: {
         registration_id: row.registration_id,
         status: row.status,
