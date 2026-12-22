@@ -1983,7 +1983,7 @@ router.post("/vendor-requests/webhook/google-sheet", async (req, res) => {
 // API 2: List Pending / Approved / Rejected Vendors + Counts
 // GET /vendor-requests?status=PENDING&search=&page=1&limit=20
 // ============================================================
-router.get("/vendor-requests", async (req, res) => {
+router.get("/vendor-requests",[auth.isAuthorized], async (req, res) => {
   try {
     const rawStatus = String(req.query.status || "PENDING").toUpperCase();
     const allowedStatuses = ["PENDING", "APPROVED", "REJECTED", "ALL"];
@@ -2075,7 +2075,7 @@ router.get("/vendor-requests", async (req, res) => {
 // API 3: Get Single Request Details (Mapped to /addVendor keys)
 // GET /vendor-requests/:id
 // ============================================================
-router.get("/vendor-requests/:id", async (req, res) => {
+router.get("/vendor-requests/:id",[auth.isAuthorized], async (req, res) => {
   try {
     const registrationId = cleanText(req.params.id).toUpperCase();
     if (!registrationId) {
@@ -2222,7 +2222,7 @@ router.get("/vendor-requests/:id", async (req, res) => {
 // API 4: Reject Pending Vendor Request
 // POST /vendor-requests/:id/reject
 // ============================================================
-router.post("/vendor-requests/:id/reject", async (req, res) => {
+router.post("/vendor-requests/:id/reject", [auth.isAuthorized], async (req, res) => {
   try {
     const portalRegId = cleanText(req.params.id).toUpperCase();
     if (!portalRegId) {
@@ -2249,8 +2249,7 @@ router.post("/vendor-requests/:id/reject", async (req, res) => {
         replacements: {
           portalRegId,
           reason,
-          // reviewedBy: req.logedINUser,
-          reviewedBy: "CRN8527467",
+          reviewedBy: req.logedINUser,
           reviewedAt,
         },
         type: invtDB.QueryTypes.UPDATE,
