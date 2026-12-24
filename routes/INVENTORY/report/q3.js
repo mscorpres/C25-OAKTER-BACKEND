@@ -924,7 +924,10 @@ router.get("/location", [auth.isAuthorized], async (req, res) => {
 				  mode = "OTHER";
 				} else if (item.fg_out_type === "REPL") {
 				  mode = "REPLACEMENT";
-				} else {
+				} else if (item.fg_out_type === "DEBT01") {
+				  mode = "DEBIT";
+				}
+				else {
 				  mode = item.fg_out_type || "--";
 				}
 				weightedSKURate = 0;

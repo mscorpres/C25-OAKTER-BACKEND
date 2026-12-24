@@ -293,7 +293,7 @@ router.get("/consumption", async (req, res) => {
         ON mfg_production_3.fgout_pro_apr_by = admin_login.CustID
       WHERE mfg_production_3.type = 'OUT'
         AND products.product_key IS NOT NULL
-        AND (mfg_production_3.fg_out_type IS NULL OR mfg_production_3.fg_out_type != 'SL001')
+        AND (mfg_production_3.fg_out_type IS NULL OR mfg_production_3.fg_out_type NOT IN ('SL001', 'DEBT01'))
         AND DATE_FORMAT(mfg_production_3.fgout_pro_apr_date, '%Y-%m-%d')
             BETWEEN :fromdate AND :todate
         ${branch ? "AND mfg_production_3.company_branch = :branch" : ""}
