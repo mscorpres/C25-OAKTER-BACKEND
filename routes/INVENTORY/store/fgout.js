@@ -193,28 +193,20 @@ router.post(
     const t = await invtDB.transaction();
 
     try {
+      // Next FG OUT number: only FGO### rows count. Godown FG transfers also write
+      // type = 'OUT' rows here (IGA/26-27/0720 ...); picking those produced
+      // "IGA/-/26270727" for every FG OUT. FOR UPDATE serialises concurrent requests.
       let stmt = await invtDB.query(
-        "SELECT mfg_pro_FGout_transaction,type FROM mfg_production_3 WHERE type = 'OUT' AND company_branch = :branch AND fg_status = 'ACTIVE' GROUP BY mfg_pro_FGout_transaction ORDER BY ID DESC LIMIT 1",
+        "SELECT MAX(CAST(SUBSTRING(mfg_pro_FGout_transaction, 4) AS UNSIGNED)) AS last_no FROM mfg_production_3 WHERE type = 'OUT' AND company_branch = :branch AND mfg_pro_FGout_transaction REGEXP '^FGO[0-9]+$' FOR UPDATE",
         {
           replacements: { branch: req.branch },
           type: invtDB.QueryTypes.SELECT,
+          transaction: t,
         },
       );
-      let transactionCode;
-
-      if (stmt.length > 0) {
-        stmt.map((item) => {
-          transactionCode = item.mfg_pro_FGout_transaction;
-          let strings = transactionCode.replace(/[0-9]/g, "");
-          let digits = (
-            Number(transactionCode.replace(/[^0-9]/g, "")) + 1
-          ).toString();
-          if (digits.length < 3) digits = ("000" + digits).substr(-3);
-          transactionCode = strings + digits;
-        });
-      } else {
-        transactionCode = "FGO001";
-      }
+      let digits = (helper.number(stmt[0]?.last_no) + 1).toString();
+      if (digits.length < 3) digits = digits.padStart(3, "0");
+      let transactionCode = "FGO" + digits;
 
       for (let i = 0; i < product_length; i++) {
         if (helper.number(req.body.qty[i]) > 0) {
