@@ -11,6 +11,7 @@ module.exports = function (app) {
   app.use("/tallysync/v1/json/jw/", require("./TALLYSYNC/jobwork/stockJournalTransfe"));
 
   app.use("/api/v1/", require("./INVENTORY/API/retriveMIN"));
+  app.use("/api/v1", require("./INVENTORY/API/minPoAutomationAPI"));
   app.use("/version", require("./VERSION/version"));
   app.use("/api/v1", require("./INVENTORY/API/locationStock"));
   app.use("/api/v1", require("./INVENTORY/API/fgStock"));
