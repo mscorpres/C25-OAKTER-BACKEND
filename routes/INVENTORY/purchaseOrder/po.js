@@ -3140,7 +3140,7 @@ router.post(
                   return;
                 }
                 let stmt4 = await invtDB.query(
-                  "INSERT INTO `rm_location` (manual_mfg_code, `in_module`,`in_vendor_addr`,`in_vendor_branch`,`company_branch`,`currency_type`,`exchange_rate`,`in_gst_cgst`,`in_gst_sgst`,`in_gst_igst`,`in_hsn_code`,`vendor_type`,`components_id`,`in_po_rate`,`qty`,`loc_in`,`any_remark`,`insert_date`,`insert_by`,`in_transaction_id`,`in_po_transaction_id`,`in_po_invoice_id`,`trans_type`,`in_vendor_name`,`in_gst_rate`,`in_gst_type`,`is_auto_cons`, rm_loc_project_id , rm_loc_cost_center, eInv_applicability, ackwlg_irn, qr_status)VALUES (:manual_mfg_code,'IN-PO',:ven_address,:ven_branch,:branch,:currency,:exchange,:cgst,:sgst,:igst,:hsncode,:vendor_type,:component,:po_rate,:qty,:location_in,:remark,:insertdate,:insertby,:in_transaction_id,:po_transaction_id,:po_invoice_id,:in_type,:vendor_name,:gstrate,:gsttype,'N' , :rm_loc_project_id , :rm_loc_cost_center,  :einv_applicability, :ackwlg_irn, :qr_status)",
+                  "INSERT INTO `rm_location` (manual_mfg_code, `in_module`,`in_vendor_addr`,`in_vendor_branch`,`company_branch`,`currency_type`,`exchange_rate`,`in_gst_cgst`,`in_gst_sgst`,`in_gst_igst`,`in_hsn_code`,`vendor_type`,`components_id`,`in_po_rate`,`qty`,`loc_in`,`any_remark`,`insert_date`,`insert_by`,`in_transaction_id`,`in_po_transaction_id`,`in_po_invoice_id`,`trans_type`,`in_vendor_name`,`in_gst_rate`,`in_gst_type`,`is_auto_cons`, rm_loc_project_id , rm_loc_cost_center, eInv_applicability, ackwlg_irn, qr_status,invoice_date)VALUES (:manual_mfg_code,'IN-PO',:ven_address,:ven_branch,:branch,:currency,:exchange,:cgst,:sgst,:igst,:hsncode,:vendor_type,:component,:po_rate,:qty,:location_in,:remark,:insertdate,:insertby,:in_transaction_id,:po_transaction_id,:po_invoice_id,:in_type,:vendor_name,:gstrate,:gsttype,'N' , :rm_loc_project_id , :rm_loc_cost_center,  :einv_applicability, :ackwlg_irn, :qr_status,:invoice_date)",
                   {
                     replacements: {
                       manual_mfg_code: req.body.manual_mfg_code[i] ?? "--",
@@ -3191,6 +3191,7 @@ router.post(
                       in_transaction_id: in_txn_no,
                       po_transaction_id: req.body.poid,
                       po_invoice_id: req.body.invoice[i],
+                      invoice_date: req.body.invoiceDate[i],
                       in_type: "INWARD",
                       vendor_name: stmt3[0].po_vendor_reg_id,
                       gstrate: req.body.gstrate[i],
