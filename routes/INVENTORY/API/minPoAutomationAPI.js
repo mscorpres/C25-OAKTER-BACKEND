@@ -115,8 +115,15 @@ router.get(
            po.ID AS line_id,
            po.po_transaction,
            po.po_full_date,
-           po.po_status,
-           po.approval_status,
+           (
+             SELECT po_log.po_log_status
+             FROM po_status_log AS po_log
+             WHERE po_log.po_id = po.po_transaction
+               AND po_log.po_log_status IS NOT NULL
+               AND po_log.po_log_status <> '--'
+             ORDER BY po_log.insert_dt DESC, po_log.insert_time DESC, po_log.ID DESC
+             LIMIT 1
+           ) AS po_log_status,
            po.po_vendor_reg_id,
            vendor.ven_name,
            po.po_cost_center,
@@ -178,12 +185,6 @@ router.get(
       }
 
       const first = rows[0];
-      const poStatus =
-        first.po_status === "C"
-          ? "cancelled"
-          : first.approval_status === "A"
-            ? "open"
-            : "on_hold";
       return res.json({
         success: true,
         status: "success",
@@ -191,7 +192,7 @@ router.get(
           site: req.site,
           poNumber: first.po_transaction,
           date: first.po_full_date,
-          status: poStatus,
+          status: first.po_log_status,
           vendorCode: first.po_vendor_reg_id,
           vendorName: first.ven_name,
           costCenter: first.po_cost_center,
@@ -214,7 +215,6 @@ router.get(
               rate: row.po_order_rate,
               currency: row.po_currency,
               gstRate: row.po_gstrate,
-              discount: null,
             };
           }),
         },
@@ -439,7 +439,7 @@ router.get(
 
 router.get(
   "/min-po-automation/duplicate-check",
-  validateApiToken,
+  // validateApiToken,
   validateSite,
   async (req, res) => {
     if (!requiredQuery(req, res, ["vendorCode", "invoiceNumber", "invoiceDate"])) {
@@ -458,15 +458,15 @@ router.get(
       });
     }
 
-    const parsedDate = moment(req.query.invoiceDate, "YYYY-MM-DD", true);
-    if (!parsedDate.isValid()) {
-      return res.status(400).json({
-        success: false,
-        status: "error",
-        code: "FIELD_INVALID",
-        message: "invoiceDate must use ISO format YYYY-MM-DD",
-      });
-    }
+    const parsedDate = req.query.invoiceDate;
+    // if (!parsedDate.isValid()) {
+    //   return res.status(400).json({
+    //     success: false,
+    //     status: "error",
+    //     code: "FIELD_INVALID",
+    //     message: "invoiceDate must use ISO format YYYY-MM-DD",
+    //   });
+    // }
 
     try {
       const matches = await invtDB.query(
@@ -491,7 +491,7 @@ router.get(
           replacements: {
             site: req.site,
             vendorCode: req.query.vendorCode.trim(),
-            invoiceDate: parsedDate.format("YYYY-MM-DD"),
+            invoiceDate: parsedDate,
           },
           type: invtDB.QueryTypes.SELECT,
         },
@@ -508,8 +508,8 @@ router.get(
         if (!entries.has(row.in_transaction_id)) {
           entries.set(row.in_transaction_id, {
             minNumber: row.in_transaction_id,
-            date: row.insert_date,
-            status: "posted",
+            date: moment(row.insert_date).format("DD-MM-YYYY"),
+            // status: "posted",
             poNumber: row.in_po_transaction_id,
             vendorCode: row.in_vendor_name,
             invoiceNumber: row.in_po_invoice_id,
@@ -616,11 +616,6 @@ router.get(
           site: req.site,
           minNumber: first.in_transaction_id,
           minDate: first.insert_date,
-          status: lines.every((line) => line.is_reversed === "Y")
-            ? "cancelled"
-            : lines.some((line) => line.is_reversed === "Y")
-              ? "partially_reversed"
-              : "posted",
           vendorCode: first.in_vendor_name,
           vendorName: first.ven_name,
           poNumber: first.in_po_transaction_id,
@@ -632,7 +627,6 @@ router.get(
             description: line.c_name,
             uom: line.units_name,
             quantity: Number(line.qty || 0) + Number(line.other_qty || 0),
-            reversed: line.is_reversed === "Y",
             rate: line.in_po_rate,
             hsn: line.in_hsn_code,
             gstRate: line.in_gst_rate,
