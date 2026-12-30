@@ -29,6 +29,7 @@
     "http-errors": "~1.6.3",
     "ifsc": "^2.0.10",
     "jade": "^1.9.2",
+    "js-yaml": "^5.6.2",
     "jsonwebtoken": "^8.5.1",
     "latest-version": "^7.0.0",
     "moment": "^2.29.3",
