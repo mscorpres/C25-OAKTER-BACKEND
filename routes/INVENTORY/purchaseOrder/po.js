@@ -23,6 +23,8 @@ const path = require("path");
 const html_to_pdf = require("html-pdf-node");
 const poPermission = require("../../../middleware/poPermission");
 
+const PO_NOTIFICATION_EMAIL = "agent@oakter.com";
+
 // GET LOCATION FOR PO INWARD
 router.post("/getLocationPOInMin", [auth.isAuthorized], async (req, res) => {
   try {
@@ -795,7 +797,7 @@ Click here to view or approve the PO
  `;
 
       let getLeaderMails = await otherDB.query(
-        `SELECT ims_po_team_leader , leader.Email_ID FROM ims_po_team LEFT JOIN ${global.ims_db_name}.admin_login leader ON leader.CustID = ims_po_team.ims_po_team_leader WHERE ims_po_team_member = :raise_by AND po_cost_center = :cost_center `,
+        `SELECT ims_po_team_leader FROM ims_po_team WHERE ims_po_team_member = :raise_by AND po_cost_center = :cost_center `,
         {
           replacements: {
             raise_by: req.body.po_raise_by,
@@ -805,14 +807,7 @@ Click here to view or approve the PO
         }
       );
 
-      let mail_id = "";
-      if (getLeaderMails.length > 0) {
-        const mail_arrr = [];
-        for (let i = 0; i < getLeaderMails.length; i++) {
-          mail_arrr.push(getLeaderMails[i].Email_ID);
-        }
-        mail_id = mail_arrr.join(",");
-      } else {
+      if (getLeaderMails.length === 0) {
         await t.rollback();
         return res.json({
           success: false,
@@ -836,7 +831,13 @@ Click here to view or approve the PO
 
         if (res3.length > 0) {
           await t.commit();
-          helper.sendMail(mail_id, null, mail_subject, mail_body, null);
+          helper.sendMail(
+            PO_NOTIFICATION_EMAIL,
+            null,
+            mail_subject,
+            mail_body,
+            null
+          );
           res.json({
             success: true,
             message:
@@ -856,7 +857,13 @@ Click here to view or approve the PO
         }
       } else {
         await t.commit();
-        helper.sendMail(mail_id, null, mail_subject, mail_body, null);
+        helper.sendMail(
+          PO_NOTIFICATION_EMAIL,
+          null,
+          mail_subject,
+          mail_body,
+          null
+        );
         res.json({
           success: true,
           message:
@@ -4957,7 +4964,7 @@ router.post("/updatePOApproval", [auth.isAuthorized], async (req, res) => {
             .generatePdf(file, options)
             .then((pdfBuffer) => {
               helper.sendMail(
-                stmt_check[0].Email_ID,
+                PO_NOTIFICATION_EMAIL,
                 null,
                 mailSubject,
                 mailMsg,
@@ -5011,7 +5018,7 @@ router.post("/rejectPo", [auth.isAuthorized], async (req, res) => {
       let transaction = await invtDB.transaction();
       try {
         const stmt = await invtDB.query(
-          "SELECT po_purchase_req.ID , admin_login.Email_ID FROM po_purchase_req LEFT JOIN admin_login ON admin_login.CustID = po_purchase_req.po_insert_by  WHERE po_transaction = :po_id GROUP BY po_transaction",
+          "SELECT po_purchase_req.ID FROM po_purchase_req WHERE po_transaction = :po_id GROUP BY po_transaction",
           {
             replacements: { po_id: req.body.poid[i] },
             type: invtDB.QueryTypes.SELECT,
@@ -5063,7 +5070,13 @@ router.post("/rejectPo", [auth.isAuthorized], async (req, res) => {
                             <p><b>Remark:-</b> ${req.body.remark}</p>
                           `;
 
-            helper.sendMail(stmt[0].Email_ID, null, po_subject, mailMsg, null);
+            helper.sendMail(
+              PO_NOTIFICATION_EMAIL,
+              null,
+              po_subject,
+              mailMsg,
+              null
+            );
           } else {
             await transaction.rollback();
             return res.json({
@@ -5565,11 +5578,10 @@ router.post(
         }
       }
 
-      // Fetch PO creator for email
+      // Fetch PO creator for the notification greeting
       const poCreatorData = await invtDB.query(
-        `SELECT DISTINCT po_raise_by, u.Email_ID
+        `SELECT DISTINCT po_raise_by
          FROM po_purchase_req p
-         LEFT JOIN ${global.ims_db_name}.admin_login u ON u.CustID = p.po_raise_by
          WHERE p.po_transaction = :po AND p.company_branch = :branch`,
         {
           replacements: { po: po_transaction, branch: req.branch },
@@ -5578,7 +5590,6 @@ router.post(
         }
       );
 
-      const poCreatorEmail = poCreatorData[0]?.Email_ID || "";
       const poCreatorName = poCreatorData[0]?.po_raise_by || "User";
 
       const rejectedComponents = components.filter((c) => c.status === "R");
@@ -5679,7 +5690,7 @@ router.post(
       await t.commit();
 
       // Email on rejection
-      if (hasRejection && poCreatorEmail) {
+      if (hasRejection) {
         const rejectedList = rejectedComponents
           .map((c) => `- Component: ${c.component_key} → Rejected${c.remark ? ` (Remark: ${c.remark})` : ""}`)
           .join("<br>");
@@ -5697,11 +5708,11 @@ router.post(
             <p><a href="${process.env.WEB_URL}/approval-po">Click here to view PO</a></p>
             <p>Thank you,<br>Approval Team</p>
           `;
-        helper.sendMail(poCreatorEmail, null, mail_subject, mail_body, null);
+        helper.sendMail(PO_NOTIFICATION_EMAIL, null, mail_subject, mail_body, null);
       }
 
       // Email on approval
-      if (hasApproval && poCreatorEmail) {
+      if (hasApproval) {
         const mailSubject = `PO APPROVED [REF ${po_transaction}]`;
         const mailMsg = `<div style="font-family: Roboto,sans-serif;">
                           <p>Hi ${poCreatorName},</p>
@@ -5716,7 +5727,7 @@ router.post(
         html_to_pdf
           .generatePdf(file, { format: "A4" })
           .then((pdfBuffer) => {
-            helper.sendMail(poCreatorEmail, null, mailSubject, mailMsg, [
+            helper.sendMail(PO_NOTIFICATION_EMAIL, null, mailSubject, mailMsg, [
               { filename: "POFILE.pdf", content: pdfBuffer },
             ]);
           })
