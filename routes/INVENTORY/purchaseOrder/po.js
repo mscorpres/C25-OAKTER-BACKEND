@@ -4964,7 +4964,7 @@ router.post("/updatePOApproval", [auth.isAuthorized], async (req, res) => {
             .generatePdf(file, options)
             .then((pdfBuffer) => {
               helper.sendMail(
-                stmt_check[0].Email_ID,
+                PO_NOTIFICATION_EMAIL,
                 null,
                 mailSubject,
                 mailMsg,
