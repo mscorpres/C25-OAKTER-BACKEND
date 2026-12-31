@@ -1,7 +1,15 @@
 const express = require("express");
 const moment = require("moment-timezone");
+const multer = require("multer");
+const path = require("path");
+const crypto = require("crypto");
 const router = express.Router();
 const { invtDB, otherDB } = require("../../../config/db/connection");
+
+const minPoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024, files: 10 },
+});
 
 const validateApiToken = async (req, res, next) => {
   const authorization = req.get("Authorization");
@@ -100,7 +108,14 @@ const handleError = (res, error, endpoint) => {
 };
 
 const normalizeInvoiceNumber = (invoiceNumber) =>
-  invoiceNumber.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+  String(invoiceNumber || "")
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .toUpperCase();
+
+const hasNumericValue = (value) =>
+  (typeof value === "number" ||
+    (typeof value === "string" && value.trim() !== "")) &&
+  Number.isFinite(Number(value));
 
 router.get(
   "/min-po-automation/po",
@@ -115,18 +130,12 @@ router.get(
            po.ID AS line_id,
            po.po_transaction,
            po.po_full_date,
-           (
-             SELECT po_log.po_log_status
-             FROM po_status_log AS po_log
-             WHERE po_log.po_id = po.po_transaction
-               AND po_log.po_log_status IS NOT NULL
-               AND po_log.po_log_status <> '--'
-             ORDER BY po_log.insert_dt DESC, po_log.insert_time DESC, po_log.ID DESC
-             LIMIT 1
-           ) AS po_log_status,
+           po.po_status,
+           po.approval_status,
            po.po_vendor_reg_id,
            vendor.ven_name,
            po.po_cost_center,
+           po.status_remark,
            cost_center.cost_center_name,
            cost_center.cost_center_short_name,
            po.po_project_name,
@@ -185,20 +194,35 @@ router.get(
       }
 
       const first = rows[0];
+      const poStatus = String(first.po_status || "");
+      const approvalStatuses = new Set(
+        rows.map((row) => String(row.approval_status || "")),
+      );
+      const approvalStatus =
+        approvalStatuses.size === 1
+          ? Array.from(approvalStatuses)[0]
+          : "MIXED";
+      const approvalLabels = {
+        P: "PENDING",
+        A: "APPROVED",
+        D: "CANCELLED",
+        R: "REJECTED",
+      };
       return res.json({
         success: true,
         status: "success",
         data: {
           site: req.site,
           poNumber: first.po_transaction,
-          date: first.po_full_date,
-          status: first.po_log_status,
+          date: moment(first.po_full_date).format("DD-MM-YYYY HH:mm:ss"),
+          status:approvalLabels[approvalStatus],
           vendorCode: first.po_vendor_reg_id,
           vendorName: first.ven_name,
           costCenter: first.po_cost_center,
           costCenterName: first.cost_center_name,
           projectCode: first.po_project_name,
           projectDescription: first.project_description,
+          poRemark: first.status_remark,
           lines: rows.map((row) => {
             const orderedQty = Number(row.po_order_qty) || 0;
             const receivedQty = Number(row.received_qty) || 0;
@@ -346,46 +370,34 @@ router.get(
   async (req, res) => {
     try {
       const allotments = await invtDB.query(
-        `SELECT locations, branch_locations
+        `SELECT locations
          FROM location_allotted
          WHERE loc_all_key = :locationKey
          LIMIT 1`,
         {
-          replacements: { locationKey: "20220212151405" },
+          replacements: { locationKey: "20220212103028" },
           type: invtDB.QueryTypes.SELECT,
         },
       );
 
-      if (!allotments.length) {
-        return res.status(500).json({
-          success: false,
-          status: "error",
-          code: "LOCATION_CONFIG_NOT_FOUND",
-          message: "Material In location allow-list is not configured",
+      if (!allotments.length || !allotments[0].locations) {
+        return res.json({
+          success: true,
+          status: "success",
+          data: {
+            site: req.site,
+            componentCode: req.query.componentCode || null,
+            componentSpecificRestrictionsAvailable: false,
+            locations: [],
+          },
         });
       }
 
-      let allowedLocationCsv = allotments[0].locations || "";
-      if (allotments[0].branch_locations) {
-        let branchLocations;
-        try {
-          branchLocations = JSON.parse(allotments[0].branch_locations);
-        } catch (error) {
-          return res.status(500).json({
-            success: false,
-            status: "error",
-            code: "LOCATION_CONFIG_INVALID",
-            message: "Material In branch location allow-list is invalid",
-          });
-        }
-        allowedLocationCsv =
-          branchLocations[req.site] || allowedLocationCsv;
-      }
-
-      const allowedLocationKeys = allowedLocationCsv
+      const allowedLocationKeys = allotments[0].locations
         .split(",")
         .map((key) => key.trim())
         .filter(Boolean);
+
       if (!allowedLocationKeys.length) {
         return res.json({
           success: true,
@@ -400,17 +412,20 @@ router.get(
       }
 
       const locations = await invtDB.query(
-        `SELECT location_key, loc_name, loc_type, loc_for
+        `SELECT
+           location_key,
+           loc_name,
+           loc_type,
+           loc_for
          FROM location_main
-         WHERE company_branch = :site
+         WHERE location_key IN (:locationKeys)
            AND loc_status = 'ACTIVE'
-           AND loc_type = '1'
-           AND location_key IN (:locationKeys)
+           AND company_branch = :site
          ORDER BY loc_name`,
         {
           replacements: {
-            site: req.site,
             locationKeys: allowedLocationKeys,
+            site: req.site,
           },
           type: invtDB.QueryTypes.SELECT,
         },
@@ -420,13 +435,9 @@ router.get(
         success: true,
         status: "success",
         data: {
-          site: req.site,
-          componentCode: req.query.componentCode || null,
-          componentSpecificRestrictionsAvailable: false,
           locations: locations.map((location) => ({
             code: location.location_key,
             name: location.loc_name,
-            type: location.loc_type,
             purpose: location.loc_for,
           })),
         },
@@ -615,7 +626,7 @@ router.get(
         data: {
           site: req.site,
           minNumber: first.in_transaction_id,
-          minDate: first.insert_date,
+          minDate: moment(first.insert_date).format("DD-MM-YYYY HH:mm:ss"),
           vendorCode: first.in_vendor_name,
           vendorName: first.ven_name,
           poNumber: first.in_po_transaction_id,
@@ -723,6 +734,1895 @@ router.get(
       });
     } catch (error) {
       return handleError(res, error, "Item master");
+    }
+  },
+);
+
+const createError = (code, field, message, expected, received) => ({
+  code,
+  field,
+  message,
+  expected: expected === undefined ? null : expected,
+  received: received === undefined ? null : received,
+});
+
+const validateInvoiceFile = (file, field) => {
+  const extension = path.extname(file.originalname).toLowerCase();
+  const validType =
+    (extension === ".pdf" && file.mimetype === "application/pdf") ||
+    ([".jpg", ".jpeg"].includes(extension) && file.mimetype === "image/jpeg") ||
+    (extension === ".png" && file.mimetype === "image/png");
+  const signatureValid =
+    (extension === ".pdf" &&
+      file.buffer.subarray(0, 5).toString() === "%PDF-") ||
+    (extension === ".png" &&
+      file.buffer
+        .subarray(0, 8)
+        .equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) ||
+    ([".jpg", ".jpeg"].includes(extension) &&
+      file.buffer[0] === 0xff &&
+      file.buffer[1] === 0xd8);
+
+  if (!validType || !signatureValid || file.size <= 0) {
+    return createError(
+      "ATTACHMENT_INVALID",
+      field,
+      "Only non-empty PDF, JPG, and PNG files are accepted",
+      "PDF/JPG/PNG up to 10 MB",
+      file.originalname,
+    );
+  }
+  return null;
+};
+
+const validateApiSiteAccess = (req, res, next) => {
+  let apiSiteAccess;
+  try {
+    apiSiteAccess = JSON.parse(process.env.MIN_PO_API_SITE_ACCESS || "{}");
+  } catch (error) {
+    console.error("MIN PO API site access configuration is invalid:", error);
+    return res.status(503).json({
+      success: false,
+      status: "error",
+      code: "CREATE_API_NOT_CONFIGURED",
+      message: "MIN_PO_API_SITE_ACCESS must be valid JSON",
+    });
+  }
+
+  if (
+    !apiSiteAccess ||
+    typeof apiSiteAccess !== "object" ||
+    Array.isArray(apiSiteAccess)
+  ) {
+    return res.status(503).json({
+      success: false,
+      status: "error",
+      code: "CREATE_API_NOT_CONFIGURED",
+      message: "MIN_PO_API_SITE_ACCESS must be a JSON object",
+    });
+  }
+
+  const permittedSites = apiSiteAccess[String(req.apiClientCode || "API")];
+  if (!Array.isArray(permittedSites)) {
+    return res.status(503).json({
+      success: false,
+      status: "error",
+      code: "CREATE_API_NOT_CONFIGURED",
+      message: "API client site permissions are not configured",
+    });
+  }
+  if (!permittedSites.map(String).includes(String(req.site))) {
+    return res.status(403).json({
+      success: false,
+      status: "error",
+      errors: [
+        createError(
+          "NOT_AUTHORISED",
+          "site",
+          "API client is not permitted to upload Material In invoices for this site",
+          permittedSites,
+          req.site,
+        ),
+      ],
+    });
+  }
+  return next();
+};
+
+const money2 = (value) =>
+  Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+
+const invoiceKey = (site, vendorCode, invoiceNumber, invoiceDate) =>
+  [site, vendorCode, normalizeInvoiceNumber(invoiceNumber), invoiceDate].join(
+    "|",
+  );
+
+const normalizeLegacyMinPayload = async (body, site, apiCreator) => {
+  const arrayFields = [
+    "component",
+    "qty",
+    "rate",
+    "currency",
+    "exchange",
+    "invoice",
+    "invoiceDate",
+    "hsncode",
+    "gsttype",
+    "gstrate",
+    "cgst",
+    "sgst",
+    "igst",
+    "location",
+  ];
+  const values = {};
+  arrayFields.forEach((field) => {
+    values[field] = Array.isArray(body[field]) ? body[field] : [body[field]];
+  });
+  const lineCount = values.component.filter(
+    (component) => component !== undefined && component !== null,
+  ).length;
+  const errors = [];
+  if (!lineCount) {
+    return {
+      errors: [
+        createError(
+          "FIELD_INVALID",
+          "component",
+          "At least one component line is required",
+          "one or more components",
+          body.component,
+        ),
+      ],
+    };
+  }
+  arrayFields.forEach((field) => {
+    if (values[field].length !== lineCount) {
+      errors.push(
+        createError(
+          "FIELD_INVALID",
+          field,
+          `${field} must have one value per component`,
+          lineCount,
+          values[field].length,
+        ),
+      );
+    }
+  });
+  if (errors.length) return { errors };
+
+  if (String(body.companybranch || "") !== String(site)) {
+    return {
+      errors: [
+        createError(
+          "NOT_AUTHORISED",
+          "companybranch",
+          "Payload companybranch must match the site query and company-branch header",
+          site,
+          body.companybranch,
+        ),
+      ],
+    };
+  }
+
+  const poRows = await invtDB.query(
+    `SELECT *
+     FROM po_purchase_req
+     WHERE company_branch = :site
+       AND po_transaction = :poNumber
+       AND po_part_status = 'ACTIVE'
+     ORDER BY ID`,
+    {
+      replacements: { site, poNumber: String(body.poid || "") },
+      type: invtDB.QueryTypes.SELECT,
+    },
+  );
+  if (!poRows.length) {
+    const otherSitePo = await invtDB.query(
+      `SELECT company_branch
+       FROM po_purchase_req
+       WHERE po_transaction = :poNumber
+       LIMIT 1`,
+      {
+        replacements: { poNumber: String(body.poid || "") },
+        type: invtDB.QueryTypes.SELECT,
+      },
+    );
+    return {
+      errors: [
+        createError(
+          otherSitePo.length ? "PO_SITE_MISMATCH" : "PO_NOT_FOUND",
+          "poid",
+          otherSitePo.length
+            ? "PO does not belong to the requested site"
+            : "PO was not found",
+          otherSitePo.length
+            ? otherSitePo.map((row) => row.company_branch)
+            : "existing PO number",
+          body.poid,
+        ),
+      ],
+    };
+  }
+  const po = poRows[0];
+  const vendorAddresses = await invtDB.query(
+    `SELECT ven_add_gst
+     FROM ven_address_detail
+     WHERE ven_id = :vendorCode
+       AND ven_address_id = :vendorAddress
+     LIMIT 1`,
+    {
+      replacements: {
+        vendorCode: po.po_vendor_reg_id,
+        vendorAddress: po.po_ven_add_id,
+      },
+      type: invtDB.QueryTypes.SELECT,
+    },
+  );
+  let siteStateCode = "";
+  try {
+    const siteStateCodes = JSON.parse(
+      process.env.MIN_PO_SITE_STATE_CODES || "{}",
+    );
+    siteStateCode = String(siteStateCodes[site] || "");
+  } catch (error) {
+    console.error("MIN PO API site state configuration is invalid:", error);
+  }
+
+  const invoiceNumber = String(values.invoice[0] || "");
+  const legacyDate = moment(values.invoiceDate[0], "DD-MM-YYYY", true);
+  const invoiceDate = legacyDate.isValid()
+    ? legacyDate.format("YYYY-MM-DD")
+    : String(values.invoiceDate[0] || "");
+  const sharedFields = ["invoice", "invoiceDate", "gsttype", "currency", "exchange"];
+  sharedFields.forEach((field) => {
+    const firstValue =
+      field === "invoiceDate" && legacyDate.isValid()
+        ? invoiceDate
+        : String(values[field][0] || "");
+    values[field].forEach((value, index) => {
+      const currentValue =
+        field === "invoiceDate"
+          ? (() => {
+              const date = moment(value, "DD-MM-YYYY", true);
+              return date.isValid() ? date.format("YYYY-MM-DD") : String(value || "");
+            })()
+          : String(value || "");
+      if (currentValue !== firstValue) {
+        errors.push(
+          createError(
+            field === "currency" || field === "exchange"
+              ? "CURRENCY_MISMATCH"
+              : "FIELD_INVALID",
+            `${field}[${index}]`,
+            `${field} must be the same for all lines in one Material In`,
+            firstValue,
+            value,
+          ),
+        );
+      }
+    });
+  });
+  if (errors.length) return { errors };
+
+  const usedPoLineIds = new Set();
+  const lines = values.component.map((componentCode, index) => {
+    const poLine = poRows.find(
+      (row) =>
+        String(row.po_part_no) === String(componentCode) &&
+        !usedPoLineIds.has(String(row.ID)),
+    );
+    if (poLine) usedPoLineIds.add(String(poLine.ID));
+    const outLocation = body.out_location
+      ? Array.isArray(body.out_location)
+        ? body.out_location[index]
+        : body.out_location
+      : 0;
+    return {
+      lineId: poLine ? poLine.ID : null,
+      componentCode: String(componentCode || ""),
+      quantity: values.qty[index],
+      rate: values.rate[index],
+      taxableValue: Number(values.qty[index]) * Number(values.rate[index]),
+      gstRate: values.gstrate[index],
+      cgst: values.cgst[index],
+      sgst: values.sgst[index],
+      igst: values.igst[index],
+      hsn: String(values.hsncode[index] || ""),
+      location: String(values.location[index] || ""),
+      autoConsume: String(outLocation || "0") === "0" ? "N" : "Y",
+      autoConsumeLocation:
+        String(outLocation || "0") === "0" ? undefined : String(outLocation),
+      manualMfgCode: String(
+        (Array.isArray(body.manual_mfg_code)
+          ? body.manual_mfg_code[index]
+          : body.manual_mfg_code) || "--",
+      ),
+      remarks: String(
+        (Array.isArray(body.remark) ? body.remark[index] : body.remark) || "",
+      ),
+    };
+  });
+  const sumField = (field) =>
+    money2(
+      values[field].reduce((sum, value) => sum + (Number(value) || 0), 0),
+    );
+  const taxableValue = money2(
+    lines.reduce((sum, line) => sum + (Number(line.taxableValue) || 0), 0),
+  );
+  const cgst = sumField("cgst");
+  const sgst = sumField("sgst");
+  const igst = sumField("igst");
+  const roundOff = 0;
+
+  return {
+    payload: {
+      header: {
+        site: String(body.companybranch),
+        poNumber: String(body.poid || ""),
+        vendorCode: String(po.po_vendor_reg_id || ""),
+        invoiceNumber,
+        invoiceDate,
+        gstin: String(vendorAddresses[0] ? vendorAddresses[0].ven_add_gst : "INVALID"),
+        gstType: String(values.gsttype[0] || ""),
+        placeOfSupply: siteStateCode.padStart(2, "0"),
+        currency: String(values.currency[0] || ""),
+        exchangeRate: values.exchange[0],
+        idempotencyKey: invoiceKey(
+          site,
+          po.po_vendor_reg_id,
+          invoiceNumber,
+          invoiceDate,
+        ),
+        approver: String(apiCreator || "API"),
+        irn: String(body.irn || "--"),
+        qrScan: String(body.qrScan || "--"),
+        remarks: String(
+          (Array.isArray(body.remark) ? body.remark[0] : body.remark) || "",
+        ),
+        totals: {
+          taxableValue,
+          cgst,
+          sgst,
+          igst,
+          roundOff,
+          invoiceTotal: money2(taxableValue + cgst + sgst + igst + roundOff),
+        },
+      },
+      lines,
+    },
+  };
+};
+
+const gstinIsValid = (value) => {
+  const gstin = String(value || "").trim().toUpperCase();
+  if (!/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(gstin)) {
+    return false;
+  }
+  const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  let factor = 2;
+  let sum = 0;
+  for (let index = 13; index >= 0; index -= 1) {
+    const product = alphabet.indexOf(gstin[index]) * factor;
+    sum += Math.floor(product / 36) + (product % 36);
+    factor = factor === 2 ? 1 : 2;
+  }
+  return gstin[14] === alphabet[(36 - (sum % 36)) % 36];
+};
+
+const uploadMinInvoice = (req, res, next) => {
+  minPoUpload.array("attachments", 10)(req, res, (error) => {
+    if (!error) return next();
+    return res.status(error.code === "LIMIT_FILE_SIZE" ? 413 : 400).json({
+      success: false,
+      status: "error",
+      errors: [
+        createError(
+          "ATTACHMENT_INVALID",
+          "attachments",
+          error.message,
+          "up to 10 files, 10 MB each",
+          null,
+        ),
+      ],
+    });
+  });
+};
+
+router.post(
+  "/min-po-automation/upload-invoice",
+  // validateApiToken,
+  validateSite,
+  // validateApiSiteAccess,
+  uploadMinInvoice,
+  async (req, res) => {
+    const files = Array.isArray(req.files) ? req.files : [];
+    if (!files.length) {
+      return res.status(422).json({
+        success: false,
+        status: "error",
+        errors: [
+          createError(
+            "ATTACHMENT_MISSING",
+            "attachments",
+            "At least one invoice file is required",
+            "one or more PDF, JPG, or PNG files",
+            0,
+          ),
+        ],
+      });
+    }
+
+    const errors = files
+      .map((file, index) =>
+        validateInvoiceFile(file, `attachments[${index}]`),
+      )
+      .filter(Boolean);
+    if (errors.length) {
+      return res.status(422).json({ success: false, status: "error", errors });
+    }
+
+    const uploadedKeys = [];
+    try {
+      const { s3Config } = require("../../../config/awsConfig");
+      const s3Path = "uploads/2025/2025-09/uploads/minInvoices";
+      const filenames = [];
+      for (const file of files) {
+        const filename = `INV${crypto.randomBytes(16).toString("hex")}${path
+          .extname(file.originalname)
+          .toLowerCase()}`;
+        const key = `${s3Path}/${filename}`;
+        await s3Config.uploadFile(
+          { buffer: file.buffer, mimetype: file.mimetype },
+          key,
+        );
+        uploadedKeys.push(key);
+        filenames.push(filename);
+      }
+
+      return res.status(201).json({
+        success: true,
+        status: "success",
+        message: "Invoice files uploaded",
+        data: filenames.join(","),
+        files: filenames,
+      });
+    } catch (error) {
+      console.error("MIN PO API invoice upload failed:", error);
+      if (uploadedKeys.length) {
+        const { s3Config } = require("../../../config/awsConfig");
+        for (const key of uploadedKeys) {
+          try {
+            await s3Config.deleteObject(key);
+          } catch (cleanupError) {
+            console.error("MIN PO invoice upload cleanup failed:", cleanupError);
+          }
+        }
+      }
+      return res.status(500).json({
+        success: false,
+        status: "error",
+        code: "ATTACHMENT_UPLOAD_FAILED",
+        message: "Invoice files could not be uploaded",
+      });
+    }
+  },
+);
+
+router.post(
+  "/min-po-automation/material-in-from-po",
+  // validateApiToken,
+  validateSite,
+  async (req, res) => {
+    let payload;
+    if (typeof req.body.payload === "string") {
+      try {
+        payload = JSON.parse(req.body.payload);
+      } catch (error) {
+        return res.status(400).json({
+          success: false,
+          status: "error",
+          errors: [
+            createError(
+              "FIELD_INVALID",
+              "payload",
+              "payload must be valid JSON",
+              '{ "header": {}, "lines": [] }',
+              null,
+            ),
+          ],
+        });
+      }
+    } else if (req.body.poid) {
+      try {
+        const normalized = await normalizeLegacyMinPayload(
+          req.body,
+          req.site,
+          req.apiClientCode,
+        );
+        if (normalized.errors) {
+          return res
+            .status(422)
+            .json({ success: false, status: "error", errors: normalized.errors });
+        }
+        payload = normalized.payload;
+      } catch (error) {
+        console.error("MIN PO API legacy payload normalization failed:", error);
+        return res.status(500).json({
+          success: false,
+          status: "error",
+          code: "MATERIAL_IN_CREATE_FAILED",
+          message: "Legacy Material In payload could not be normalized",
+        });
+      }
+    } else {
+      return res.status(400).json({
+        success: false,
+        status: "error",
+        errors: [
+          createError(
+            "FIELD_INVALID",
+            "payload",
+            "Send the legacy poMIN request fields or a payload JSON field",
+            "legacy poMIN fields",
+            null,
+          ),
+        ],
+      });
+    }
+
+    const header = payload && payload.header;
+    const lines = payload && payload.lines;
+    const apiCreator = "CRN8527467";
+    const errors = [];
+    if (!header || !Array.isArray(lines) || !lines.length) {
+      errors.push(
+        createError(
+          "FIELD_INVALID",
+          "payload",
+          "A header and at least one line are required",
+          '{ "header": {}, "lines": [] }',
+          null,
+        ),
+      );
+    }
+    if (errors.length) {
+      return res.status(422).json({ success: false, status: "error", errors });
+    }
+
+    if (String(header.site || "") !== String(req.site)) {
+      errors.push(
+        createError(
+          "NOT_AUTHORISED",
+          "header.site",
+          "Payload site must match the site query and company-branch header",
+          req.site,
+          header.site,
+        ),
+      );
+    }
+    let siteStateCodes;
+    let openPeriods;
+    let apiSiteAccess;
+    try {
+      siteStateCodes = JSON.parse(
+        process.env.MIN_PO_SITE_STATE_CODES || "{}",
+      );
+      openPeriods = JSON.parse(process.env.MIN_PO_OPEN_PERIODS || "{}");
+      apiSiteAccess = JSON.parse(process.env.MIN_PO_API_SITE_ACCESS || "{}");
+
+      console.log("MIN PO API site state codes:", siteStateCodes, "MIN PO API open periods:", openPeriods, "MIN PO API site access:", apiSiteAccess);
+
+    } catch (error) {
+      console.error("MIN PO API site/access/period configuration is invalid:==================================================", error);
+      return res.status(503).json({
+        success: false,
+        status: "error",
+        code: "CREATE_API_NOT_CONFIGURED",
+        message:
+          "MIN_PO_SITE_STATE_CODES, MIN_PO_OPEN_PERIODS, and MIN_PO_API_SITE_ACCESS must be valid JSON",
+      });
+    }
+    if (
+      !siteStateCodes ||
+      typeof siteStateCodes !== "object" ||
+      Array.isArray(siteStateCodes) ||
+      !openPeriods ||
+      typeof openPeriods !== "object" ||
+      Array.isArray(openPeriods) ||
+      !apiSiteAccess ||
+      typeof apiSiteAccess !== "object" ||
+      Array.isArray(apiSiteAccess)
+    ) {
+      return res.status(503).json({
+        success: false,
+        status: "error",
+        code: "CREATE_API_NOT_CONFIGURED",
+        message:
+          "MIN_PO_SITE_STATE_CODES, MIN_PO_OPEN_PERIODS, and MIN_PO_API_SITE_ACCESS must be JSON objects",
+      });
+    }
+    const permittedSites = apiSiteAccess[apiCreator];
+    if (!Array.isArray(permittedSites)) {
+      return res.status(503).json({
+        success: false,
+        status: "error",
+        code: "CREATE_API_NOT_CONFIGURED",
+        message: "API client site permissions are not configured",
+      });
+    }
+    if (!permittedSites.map(String).includes(String(req.site))) {
+      return res.status(403).json({
+        success: false,
+        status: "error",
+        errors: [
+          createError(
+            "NOT_AUTHORISED",
+            "site",
+            "API client is not permitted to create Material In for this site",
+            permittedSites,
+            req.site,
+          ),
+        ],
+      });
+    }
+    const configuredSiteState = String(siteStateCodes[req.site] || "");
+    const siteStateCode = configuredSiteState.padStart(2, "0");
+    if (!/^\d{1,2}$/.test(configuredSiteState)) {
+      return res.status(503).json({
+        success: false,
+        status: "error",
+        code: "CREATE_API_NOT_CONFIGURED",
+        message: "No GST state code is configured for this site",
+      });
+    }
+    if (!Array.isArray(openPeriods[req.site])) {
+      return res.status(503).json({
+        success: false,
+        status: "error",
+        code: "CREATE_API_NOT_CONFIGURED",
+        message: "Open accounting periods are not configured for this site",
+      });
+    }
+    if (
+      openPeriods[req.site].some(
+        (period) =>
+          typeof period !== "string" ||
+          !moment(period, "YYYY-MM", true).isValid(),
+      )
+    ) {
+      return res.status(503).json({
+        success: false,
+        status: "error",
+        code: "CREATE_API_NOT_CONFIGURED",
+        message: "Open periods must use YYYY-MM format",
+      });
+    }
+    [
+      "poNumber",
+      "vendorCode",
+      "invoiceNumber",
+      "invoiceDate",
+      "gstin",
+      "gstType",
+      "placeOfSupply",
+      "currency",
+      "idempotencyKey",
+      "approver",
+    ].forEach((field) => {
+      if (
+        typeof header[field] !== "string" ||
+        header[field].trim() === "" ||
+        header[field].length > 100 ||
+        /[\u0000-\u001f]/.test(header[field])
+      ) {
+        errors.push(
+          createError(
+            "FIELD_INVALID",
+            `header.${field}`,
+            `${field} is required`,
+            "non-empty string",
+            header[field],
+          ),
+        );
+      }
+    });
+    if (
+      header.remarks !== undefined &&
+      (typeof header.remarks !== "string" || header.remarks.length > 1000)
+    ) {
+      errors.push(
+        createError(
+          "FIELD_INVALID",
+          "header.remarks",
+          "Remarks must be a string of at most 1000 characters",
+          "string up to 1000 characters",
+          header.remarks,
+        ),
+      );
+    }
+    if (
+      typeof header.invoiceNumber === "string" &&
+      !/^[A-Za-z0-9][A-Za-z0-9\s./_-]{0,99}$/.test(header.invoiceNumber)
+    ) {
+      errors.push(
+        createError(
+          "FIELD_INVALID",
+          "header.invoiceNumber",
+          "Invoice number contains unsupported characters or is too long",
+          "letters, digits, spaces, dot, slash, underscore, or hyphen",
+          header.invoiceNumber,
+        ),
+      );
+    }
+    const parsedInvoiceDate = moment(header.invoiceDate, "YYYY-MM-DD", true);
+    if (!parsedInvoiceDate.isValid()) {
+      errors.push(
+        createError(
+          "FIELD_INVALID",
+          "header.invoiceDate",
+          "Invoice date must use YYYY-MM-DD format",
+          "YYYY-MM-DD",
+          header.invoiceDate,
+        ),
+      );
+    } else {
+      if (parsedInvoiceDate.isAfter(moment().tz("Asia/Kolkata"), "day")) {
+        errors.push(
+          createError(
+            "DATE_FUTURE",
+            "header.invoiceDate",
+            "Invoice date cannot be in the future",
+            moment().tz("Asia/Kolkata").format("YYYY-MM-DD"),
+            header.invoiceDate,
+          ),
+        );
+      }
+    }
+    if (!gstinIsValid(header.gstin)) {
+      errors.push(
+        createError(
+          "GSTIN_INVALID",
+          "header.gstin",
+          "GSTIN format or check digit is invalid",
+          "valid 15-character GSTIN",
+          header.gstin,
+        ),
+      );
+    }
+    const gstTypeValue = String(header.gstType || "").trim().toUpperCase();
+    const intraState = ["L", "LOCAL", "INTRA-STATE", "INTRASTATE"].includes(
+      gstTypeValue,
+    );
+    const interState = ["I", "INTER-STATE", "INTERSTATE"].includes(
+      gstTypeValue,
+    );
+    if (!intraState && !interState) {
+      errors.push(
+        createError(
+          "FIELD_INVALID",
+          "header.gstType",
+          "GST type must be intra-state or inter-state",
+          ["L", "I"],
+          header.gstType,
+        ),
+      );
+    }
+    if (
+      !hasNumericValue(header.exchangeRate) ||
+      Number(header.exchangeRate) <= 0
+    ) {
+      errors.push(
+        createError(
+          "FIELD_INVALID",
+          "header.exchangeRate",
+          "Exchange rate must be a positive number",
+          "> 0",
+          header.exchangeRate,
+        ),
+      );
+    }
+    if (!header.totals || typeof header.totals !== "object") {
+      errors.push(
+        createError(
+          "FIELD_INVALID",
+          "header.totals",
+          "Invoice totals are required",
+          "taxableValue, cgst, sgst, igst, roundOff, invoiceTotal",
+          header.totals,
+        ),
+      );
+    } else {
+      [
+        "taxableValue",
+        "cgst",
+        "sgst",
+        "igst",
+        "roundOff",
+        "invoiceTotal",
+      ].forEach((field) => {
+        if (!hasNumericValue(header.totals[field])) {
+          errors.push(
+            createError(
+              "FIELD_INVALID",
+              `header.totals.${field}`,
+              `${field} must be a number`,
+              "number",
+              header.totals[field],
+            ),
+          );
+        } else if (
+          field !== "roundOff" &&
+          Number(header.totals[field]) < 0
+        ) {
+          errors.push(
+            createError(
+              "FIELD_INVALID",
+              `header.totals.${field}`,
+              `${field} cannot be negative`,
+              "number >= 0",
+              header.totals[field],
+            ),
+          );
+        }
+      });
+    }
+    if (!normalizeInvoiceNumber(String(header.invoiceNumber || ""))) {
+      errors.push(
+        createError(
+          "FIELD_INVALID",
+          "header.invoiceNumber",
+          "Invoice number must contain letters or digits",
+          "letters and/or digits",
+          header.invoiceNumber,
+        ),
+      );
+    }
+    if (
+      typeof header.idempotencyKey !== "string" ||
+      header.idempotencyKey.trim().length === 0 ||
+      header.idempotencyKey.trim().length > 200
+    ) {
+      errors.push(
+        createError(
+          "FIELD_INVALID",
+          "header.idempotencyKey",
+          "Idempotency key must be 1 to 200 characters",
+          "non-empty string",
+          header.idempotencyKey,
+        ),
+      );
+    } else {
+      const expectedKey = invoiceKey(
+        req.site,
+        header.vendorCode,
+        header.invoiceNumber,
+        header.invoiceDate,
+      );
+      if (
+        normalizeInvoiceNumber(header.idempotencyKey) !==
+        normalizeInvoiceNumber(expectedKey)
+      ) {
+        errors.push(
+          createError(
+            "FIELD_INVALID",
+            "header.idempotencyKey",
+            "Idempotency key must be built from site, vendor, invoice number, and invoice date",
+            expectedKey,
+            header.idempotencyKey,
+          ),
+        );
+      }
+    }
+    if (errors.length) {
+      return res.status(422).json({ success: false, status: "error", errors });
+    }
+
+    let transaction;
+    let invoiceFiles = [];
+    try {
+      transaction = await invtDB.transaction();
+      const poRows = await invtDB.query(
+        `SELECT *
+         FROM po_purchase_req
+         WHERE company_branch = :site
+           AND po_transaction = :poNumber
+         ORDER BY ID
+         FOR UPDATE`,
+        {
+          replacements: { site: req.site, poNumber: header.poNumber },
+          type: invtDB.QueryTypes.SELECT,
+          transaction,
+        },
+      );
+      if (!poRows.length) {
+        const otherSitePo = await invtDB.query(
+          `SELECT company_branch
+           FROM po_purchase_req
+           WHERE po_transaction = :poNumber
+           LIMIT 1`,
+          {
+            replacements: { poNumber: header.poNumber },
+            type: invtDB.QueryTypes.SELECT,
+            transaction,
+          },
+        );
+        errors.push(
+          createError(
+            otherSitePo.length ? "PO_SITE_MISMATCH" : "PO_NOT_FOUND",
+            "header.poNumber",
+            otherSitePo.length
+              ? "PO does not belong to the requested site"
+              : "PO was not found",
+            otherSitePo.length
+              ? otherSitePo.map((row) => row.company_branch)
+              : "existing PO number",
+            header.poNumber,
+          ),
+        );
+        await transaction.rollback();
+        return res.status(422).json({ success: false, status: "error", errors });
+      }
+
+      const duplicateCandidates = await invtDB.query(
+        `SELECT in_transaction_id, in_po_invoice_id, invoice_date, insert_by
+         FROM rm_location
+         WHERE company_branch = :site
+           AND in_module = 'IN-PO'
+           AND trans_type = 'INWARD'
+           AND in_vendor_name = :vendorCode
+           AND (
+             DATE(invoice_date) = :invoiceDate
+             OR (invoice_date IS NULL AND DATE(insert_date) = :invoiceDate)
+           )
+           AND COALESCE(is_reversed, 'N') <> 'Y'
+         FOR UPDATE`,
+        {
+          replacements: {
+            site: req.site,
+            vendorCode: header.vendorCode,
+            invoiceDate: header.invoiceDate,
+          },
+          type: invtDB.QueryTypes.SELECT,
+          transaction,
+        },
+      );
+      const duplicate = duplicateCandidates.find(
+        (row) =>
+          normalizeInvoiceNumber(row.in_po_invoice_id || "") ===
+          normalizeInvoiceNumber(header.invoiceNumber),
+      );
+      if (duplicate) {
+        if (String(duplicate.insert_by || "") !== apiCreator) {
+          errors.push(
+            createError(
+              "DUPLICATE_INVOICE",
+              "header.invoiceNumber",
+              "A non-cancelled Material In already exists for this vendor invoice",
+              "no existing Material In",
+              duplicate.in_transaction_id,
+            ),
+          );
+          await transaction.rollback();
+          return res.status(409).json({
+            success: false,
+            status: "error",
+            errors,
+          });
+        }
+        const priorRows = await invtDB.query(
+          `SELECT MIN(insert_date) AS min_date
+           FROM rm_location
+           WHERE company_branch = :site
+             AND in_transaction_id = :minNumber
+             AND in_module = 'IN-PO'
+             AND trans_type = 'INWARD'`,
+          {
+            replacements: {
+              site: req.site,
+              minNumber: duplicate.in_transaction_id,
+            },
+            type: invtDB.QueryTypes.SELECT,
+            transaction,
+          },
+        );
+        await transaction.rollback();
+        return res.json({
+          success: true,
+          status: "success",
+          data: {
+            minNumber: duplicate.in_transaction_id,
+            minDate: priorRows[0].min_date,
+            status: "posted",
+            duplicate: true,
+          },
+        });
+      }
+
+      const po = poRows[0];
+      const activePoLines = poRows.filter(
+        (row) => row.po_part_status === "ACTIVE",
+      );
+      const poStatus = String(po.po_status || "");
+      const approvedPoLines = activePoLines.filter(
+        (row) => String(row.approval_status || "") === "A",
+      );
+      if (poStatus === "C" || !approvedPoLines.length) {
+        errors.push(
+          createError(
+            "PO_NOT_OPEN",
+            "header.poNumber",
+            "PO must have at least one active line with approval status A and must not be closed",
+            { po_status: "not C", approval_status: "A" },
+            {
+              po_status: poStatus,
+              approvalStatuses: Array.from(
+                new Set(activePoLines.map((row) => row.approval_status)),
+              ),
+            },
+          ),
+        );
+      }
+      if (String(po.po_vendor_reg_id) !== String(header.vendorCode)) {
+        errors.push(
+          createError(
+            "PO_VENDOR_MISMATCH",
+            "header.vendorCode",
+            "Vendor does not match the PO vendor",
+            po.po_vendor_reg_id,
+            header.vendorCode,
+          ),
+        );
+      }
+      const poDate = moment(po.po_insert_date);
+      if (
+        parsedInvoiceDate.isValid() &&
+        (!poDate.isValid() || parsedInvoiceDate.isBefore(poDate, "day"))
+      ) {
+        errors.push(
+          createError(
+            "DATE_BEFORE_PO",
+            "header.invoiceDate",
+            "Invoice date cannot be before the PO insert date",
+            poDate.isValid() ? poDate.format("YYYY-MM-DD") : "valid PO insert date",
+            header.invoiceDate,
+          ),
+        );
+      }
+
+      const vendorRows = await invtDB.query(
+        `SELECT vendor.ven_register_id, vendor.status,
+                address.ven_add_gst, address.ven_state,
+                vendor.ven_einvoice_status
+         FROM ven_basic_detail AS vendor
+         LEFT JOIN ven_address_detail AS address
+           ON address.ven_id = vendor.ven_register_id
+         WHERE vendor.ven_register_id = :vendorCode`,
+        {
+          replacements: { vendorCode: header.vendorCode },
+          type: invtDB.QueryTypes.SELECT,
+          transaction,
+        },
+      );
+      if (!vendorRows.length || vendorRows[0].status !== "A") {
+        errors.push(
+          createError(
+            "VENDOR_BLOCKED",
+            "header.vendorCode",
+            "Vendor is inactive or blocked",
+            "active vendor",
+            vendorRows.length ? vendorRows[0].status : "not found",
+          ),
+        );
+      }
+      if (
+        vendorRows.length &&
+        !vendorRows.some(
+          (row) =>
+            String(row.ven_add_gst || "").toUpperCase() ===
+            String(header.gstin).trim().toUpperCase(),
+        )
+      ) {
+        errors.push(
+          createError(
+            "GSTIN_NOT_VENDOR",
+            "header.gstin",
+            "GSTIN is not registered to the PO vendor",
+            vendorRows.map((row) => row.ven_add_gst).filter(Boolean),
+            header.gstin,
+          ),
+        );
+      }
+      const vendorAddress = vendorRows.find(
+        (row) =>
+          String(row.ven_add_gst || "").trim().toUpperCase() ===
+          String(header.gstin).trim().toUpperCase(),
+      );
+      const vendorState = String(
+        vendorAddress ? vendorAddress.ven_state || "" : "",
+      )
+        .trim()
+        .padStart(2, "0");
+      const placeOfSupply = String(header.placeOfSupply).trim().padStart(2, "0");
+      if (
+        !/^\d{2}$/.test(vendorState) ||
+        !/^\d{2}$/.test(placeOfSupply) ||
+        placeOfSupply !== siteStateCode ||
+        (intraState && vendorState !== siteStateCode) ||
+        (interState && vendorState === siteStateCode)
+      ) {
+        errors.push(
+          createError(
+            "GST_TYPE_MISMATCH",
+            "header.gstType",
+            "GST type and place of supply do not match the configured site state",
+            {
+              siteStateCode,
+              vendorStateCode: vendorAddress ? vendorAddress.ven_state : null,
+              gstType: vendorState === siteStateCode ? "L" : "I",
+            },
+            { gstType: header.gstType, placeOfSupply: header.placeOfSupply },
+          ),
+        );
+      }
+      if (errors.length) {
+        await transaction.rollback();
+        return res.status(422).json({ success: false, status: "error", errors });
+      }
+
+      const currentDate = moment().tz("Asia/Kolkata");
+      const financialYearStart =
+        currentDate.month() < 3
+          ? currentDate.clone().subtract(1, "year").month(3).date(1)
+          : currentDate.clone().month(3).date(1);
+      if (parsedInvoiceDate.isBefore(financialYearStart, "day")) {
+        errors.push(
+          createError(
+            "DATE_PERIOD_CLOSED",
+            "header.invoiceDate",
+            "Invoice date is outside the current financial year",
+            `on or after ${financialYearStart.format("YYYY-MM-DD")}`,
+            header.invoiceDate,
+          ),
+        );
+        await transaction.rollback();
+        return res.status(422).json({ success: false, status: "error", errors });
+      }
+      const currencyRows = await invtDB.query(
+        `SELECT currency_id
+         FROM ims_currency
+         WHERE currency_id = :currency
+         LIMIT 1`,
+        {
+          replacements: { currency: header.currency },
+          type: invtDB.QueryTypes.SELECT,
+          transaction,
+        },
+      );
+      if (!currencyRows.length) {
+        errors.push(
+          createError(
+            "CURRENCY_MISMATCH",
+            "header.currency",
+            "Currency is not active or is not available in IMS",
+            "active IMS currency",
+            header.currency,
+          ),
+        );
+        await transaction.rollback();
+        return res.status(422).json({ success: false, status: "error", errors });
+      }
+      const invoiceMonth = parsedInvoiceDate.format("YYYY-MM");
+      if (!openPeriods[req.site].includes(invoiceMonth)) {
+        errors.push(
+          createError(
+            "DATE_PERIOD_CLOSED",
+            "header.invoiceDate",
+            "Invoice date is not in an open accounting period for this site",
+            openPeriods[req.site],
+            invoiceMonth,
+          ),
+        );
+        await transaction.rollback();
+        return res.status(422).json({ success: false, status: "error", errors });
+      }
+
+      const usedLines = new Set();
+      const calculated = { taxableValue: 0, cgst: 0, sgst: 0, igst: 0 };
+      for (let index = 0; index < lines.length; index += 1) {
+        const line = lines[index] || {};
+        const field = `lines[${index}]`;
+        if (
+          !Number.isInteger(Number(line.lineId)) ||
+          typeof line.componentCode !== "string" ||
+          line.componentCode.trim() === "" ||
+          line.componentCode.length > 100 ||
+          typeof line.hsn !== "string" ||
+          !/^\d{4,8}$/.test(line.hsn) ||
+          typeof line.location !== "string" ||
+          line.location.trim() === "" ||
+          line.location.length > 100 ||
+          !["Y", "N"].includes(String(line.autoConsume || "").toUpperCase())
+        ) {
+          errors.push(
+            createError(
+              "FIELD_INVALID",
+              field,
+              "Line id, component, HSN, location, and autoConsume have invalid formats",
+              {
+                lineId: "integer",
+                componentCode: "non-empty string up to 100 characters",
+                hsn: "4 to 8 digits",
+                location: "non-empty string up to 100 characters",
+                autoConsume: ["Y", "N"],
+              },
+              line,
+            ),
+          );
+        }
+        if (
+          line.remarks !== undefined &&
+          (typeof line.remarks !== "string" || line.remarks.length > 1000)
+        ) {
+          errors.push(
+            createError(
+              "FIELD_INVALID",
+              `${field}.remarks`,
+              "Line remarks must be a string of at most 1000 characters",
+              "string up to 1000 characters",
+              line.remarks,
+            ),
+          );
+        }
+        const poLine = activePoLines.find(
+          (candidate) =>
+            String(candidate.ID) === String(line.lineId) &&
+            String(candidate.po_part_no) === String(line.componentCode),
+        );
+        if (!poLine || usedLines.has(String(line.lineId))) {
+          errors.push(
+            createError(
+              "LINE_NOT_ON_PO",
+              `${field}.lineId`,
+              "Line id and component must identify a unique active PO line",
+              activePoLines.map((row) => ({
+                lineId: row.ID,
+                componentCode: row.po_part_no,
+              })),
+              { lineId: line.lineId, componentCode: line.componentCode },
+            ),
+          );
+          continue;
+        }
+        if (String(poLine.approval_status || "") !== "A") {
+          errors.push(
+            createError(
+              "PO_NOT_OPEN",
+              `${field}.lineId`,
+              "The requested PO line is not approved",
+              "approval_status A",
+              poLine.approval_status,
+            ),
+          );
+          continue;
+        }
+        usedLines.add(String(line.lineId));
+        const qty = Number(line.quantity);
+        const rate = Number(line.rate);
+        const pending = Number(poLine.po_pending_qty);
+        if (!Number.isFinite(pending) || pending < 0) {
+          errors.push(
+            createError("QTY_INVALID", `${field}.quantity`, "PO pending quantity is invalid", "pending quantity >= 0", poLine.po_pending_qty),
+          );
+        } else if (!hasNumericValue(line.quantity) || qty <= 0) {
+          errors.push(
+            createError("QTY_INVALID", `${field}.quantity`, "Quantity must be greater than zero", "> 0", line.quantity),
+          );
+        } else if (qty > pending) {
+          errors.push(
+            createError("QTY_EXCEEDS_PENDING", `${field}.quantity`, "Quantity exceeds PO pending quantity", pending, qty),
+          );
+        }
+        const poRate = Number(poLine.po_order_rate);
+        if (
+          !hasNumericValue(line.rate) ||
+          rate < 0 ||
+          !Number.isFinite(poRate) ||
+          Math.abs(rate - poRate) > Math.abs(poRate) * 0.005
+        ) {
+          errors.push(
+            createError("RATE_OUT_OF_TOLERANCE", `${field}.rate`, "Rate is outside the 0.5% PO tolerance", poLine.po_order_rate, line.rate),
+          );
+        }
+        if (
+          !hasNumericValue(line.gstRate) ||
+          !Number.isFinite(Number(poLine.po_gstrate)) ||
+          Math.abs(Number(line.gstRate) - Number(poLine.po_gstrate)) >
+            0.000001 ||
+          String(header.currency) !== String(poLine.po_currency) ||
+          (Number(header.exchangeRate) !== Number(poLine.po_exchange || 1) &&
+            String(poLine.po_currency) !== "364907247") ||
+          (String(poLine.po_currency) === "364907247" &&
+            Number(header.exchangeRate) !== 1)
+        ) {
+          errors.push(
+            createError(
+              String(header.currency) !== String(poLine.po_currency) ||
+              (Number(header.exchangeRate) !== Number(poLine.po_exchange || 1) &&
+                String(poLine.po_currency) !== "364907247") ||
+              (String(poLine.po_currency) === "364907247" &&
+                Number(header.exchangeRate) !== 1)
+                ? "CURRENCY_MISMATCH"
+                : "GST_RATE_MISMATCH",
+              `${field}.gstRate/exchangeRate`,
+              "Currency and GST rate must match the PO line",
+              {
+                currency: poLine.po_currency,
+                exchangeRate: poLine.po_exchange,
+                gstRate: poLine.po_gstrate,
+              },
+              {
+                currency: header.currency,
+                exchangeRate: header.exchangeRate,
+                gstRate: line.gstRate,
+              },
+            ),
+          );
+        }
+        const components = await invtDB.query(
+          `SELECT c_hsn, c_gst, c_is_enabled
+           FROM components
+           WHERE component_key = :componentCode
+           LIMIT 1`,
+          {
+            replacements: { componentCode: line.componentCode },
+            type: invtDB.QueryTypes.SELECT,
+            transaction,
+          },
+        );
+        const component = components[0];
+        if (!component || component.c_is_enabled !== "Y") {
+          errors.push(
+            createError("LINE_NOT_ON_PO", `${field}.componentCode`, "Component is not active", "active component", line.componentCode),
+          );
+        } else if (
+          String(String(line.hsn).replace(/\D/g, "")) !==
+            String(String(poLine.po_hsncode || "").replace(/\D/g, "")) ||
+          String(String(line.hsn).replace(/\D/g, "")) !==
+            String(String(component.c_hsn || "").replace(/\D/g, ""))
+        ) {
+          errors.push(
+            createError("HSN_MISMATCH", `${field}.hsn`, "HSN must match the PO and item master", poLine.po_hsncode, line.hsn),
+          );
+        }
+        if (
+          component &&
+          Number(line.gstRate) !== Number(component.c_gst)
+        ) {
+          errors.push(
+            createError(
+              "GST_RATE_MISMATCH",
+              `${field}.gstRate`,
+              "GST rate must match the item master",
+              component.c_gst,
+              line.gstRate,
+            ),
+          );
+        }
+        const locationRows = await invtDB.query(
+          `SELECT location_key
+           FROM location_main
+           WHERE location_key = :location
+             AND company_branch = :site
+             AND loc_status = 'ACTIVE'
+             AND loc_type = '1'
+             AND loc_for = 'INVT'
+           LIMIT 1`,
+          {
+            replacements: { location: line.location, site: req.site },
+            type: invtDB.QueryTypes.SELECT,
+            transaction,
+          },
+        );
+        if (!locationRows.length) {
+          errors.push(
+            createError("LOCATION_INVALID", `${field}.location`, "Location must be active for the site", req.site, line.location),
+          );
+        }
+
+        const taxable = Number(line.taxableValue);
+        const expectedTaxable = qty * rate;
+        const gstRate = Number(line.gstRate);
+        const expectedTax = money2((taxable * gstRate) / 100);
+        const localSupply = intraState;
+        const expectedCgst = localSupply ? money2(expectedTax / 2) : 0;
+        const expectedSgst = localSupply ? money2(expectedTax - expectedCgst) : 0;
+        const expectedIgst = localSupply ? 0 : expectedTax;
+        if (
+          !hasNumericValue(line.taxableValue) ||
+          !Number.isFinite(taxable) ||
+          taxable < 0 ||
+          Math.abs(taxable - expectedTaxable) > 0.01
+        ) {
+          errors.push(
+            createError("AMOUNT_MISMATCH", `${field}.taxableValue`, "Taxable value must equal quantity times rate", money2(expectedTaxable), line.taxableValue),
+          );
+        }
+        if (
+          !hasNumericValue(line.cgst) ||
+          !hasNumericValue(line.sgst) ||
+          !hasNumericValue(line.igst) ||
+          Math.abs(Number(line.cgst) - expectedCgst) > 0.01 ||
+          Math.abs(Number(line.sgst) - expectedSgst) > 0.01 ||
+          Math.abs(Number(line.igst) - expectedIgst) > 0.01
+        ) {
+          errors.push(
+            createError("TAX_MISMATCH", `${field}.cgst/sgst/igst`, "Line tax does not match taxable value and GST type", { cgst: expectedCgst, sgst: expectedSgst, igst: expectedIgst }, { cgst: line.cgst, sgst: line.sgst, igst: line.igst }),
+          );
+        }
+        calculated.taxableValue += Number.isFinite(taxable) ? taxable : 0;
+        calculated.cgst += Number(line.cgst) || 0;
+        calculated.sgst += Number(line.sgst) || 0;
+        calculated.igst += Number(line.igst) || 0;
+        if (String(line.autoConsume || "N").toUpperCase() === "Y") {
+          if (!line.autoConsumeLocation) {
+            errors.push(
+              createError("FIELD_INVALID", `${field}.autoConsumeLocation`, "Destination is required for auto-consume", "active location", line.autoConsumeLocation),
+            );
+          } else {
+            const autoLocation = await invtDB.query(
+              `SELECT location_key
+               FROM location_main
+               WHERE location_key = :location
+                 AND company_branch = :site
+                 AND loc_status = 'ACTIVE'
+                 AND loc_type = '1'
+                 AND loc_for = 'INVT'
+               LIMIT 1`,
+              {
+                replacements: {
+                  location: line.autoConsumeLocation,
+                  site: req.site,
+                },
+                type: invtDB.QueryTypes.SELECT,
+                transaction,
+              },
+            );
+            if (!autoLocation.length) {
+              errors.push(
+                createError("LOCATION_INVALID", `${field}.autoConsumeLocation`, "Auto-consume destination must be active for the site", req.site, line.autoConsumeLocation),
+              );
+            }
+          }
+        } else if (
+          line.autoConsume !== undefined &&
+          String(line.autoConsume).toUpperCase() !== "N"
+        ) {
+          errors.push(
+            createError("FIELD_INVALID", `${field}.autoConsume`, "autoConsume must be Y or N", ["Y", "N"], line.autoConsume),
+          );
+        }
+      }
+
+      const totals = header.totals || {};
+      ["taxableValue", "cgst", "sgst", "igst", "roundOff", "invoiceTotal"].forEach(
+        (name) => {
+          if (!Number.isFinite(Number(totals[name]))) {
+            errors.push(
+              createError("FIELD_INVALID", `header.totals.${name}`, `${name} must be a number`, "number", totals[name]),
+            );
+          }
+        },
+      );
+      const roundOff = Number(totals.roundOff) || 0;
+      const expectedInvoiceTotal =
+        calculated.taxableValue +
+        calculated.cgst +
+        calculated.sgst +
+        calculated.igst +
+        roundOff;
+      if (
+        Math.abs(Number(totals.taxableValue) - calculated.taxableValue) > 0.01 ||
+        Math.abs(Number(totals.cgst) - calculated.cgst) > 0.01 ||
+        Math.abs(Number(totals.sgst) - calculated.sgst) > 0.01 ||
+        Math.abs(Number(totals.igst) - calculated.igst) > 0.01
+      ) {
+        errors.push(
+          createError("AMOUNT_MISMATCH", "header.totals", "Header totals must match line totals", calculated, totals),
+        );
+      }
+      if (Math.abs(roundOff) > 1 || Math.abs(Number(totals.invoiceTotal) - expectedInvoiceTotal) > 0.01) {
+        errors.push(
+          createError("TOTAL_MISMATCH", "header.totals.invoiceTotal", "Invoice total must equal line totals plus round-off of at most 1.00", money2(expectedInvoiceTotal), totals.invoiceTotal),
+        );
+      }
+
+      const locationAllotments = await invtDB.query(
+        `SELECT locations, branch_locations
+         FROM location_allotted
+         WHERE loc_all_key = '20220212151405'
+         LIMIT 1`,
+        { type: invtDB.QueryTypes.SELECT, transaction },
+      );
+      if (locationAllotments.length) {
+        let allowedCsv = locationAllotments[0].locations || "";
+        if (locationAllotments[0].branch_locations) {
+          try {
+            const branchLocations = JSON.parse(
+              locationAllotments[0].branch_locations,
+            );
+            allowedCsv = branchLocations[req.site] || allowedCsv;
+          } catch (error) {
+            errors.push(
+              createError(
+                "LOCATION_INVALID",
+                "lines.location",
+                "Material In branch location allow-list is invalid",
+                "valid location allow-list JSON",
+                locationAllotments[0].branch_locations,
+              ),
+            );
+          }
+        }
+        const allowedLocations = new Set(
+          String(allowedCsv)
+            .split(",")
+            .map((location) => location.trim())
+            .filter(Boolean),
+        );
+        lines.forEach((line, index) => {
+          [line.location, line.autoConsumeLocation]
+            .filter(Boolean)
+            .forEach((location) => {
+              if (!allowedLocations.has(String(location))) {
+                errors.push(
+                  createError("LOCATION_INVALID", `lines[${index}].location`, "Location is not allowed for Material In", Array.from(allowedLocations), location),
+                );
+              }
+            });
+        });
+        if (!allowedLocations.size) {
+          errors.push(
+            createError(
+              "LOCATION_INVALID",
+              "lines.location",
+              "Material In location allow-list has no locations configured for the site",
+              "one or more allowed locations",
+              null,
+            ),
+          );
+        }
+      } else {
+        errors.push(
+          createError("LOCATION_INVALID", "lines.location", "Material In location allow-list is not configured", "configured allow-list", null),
+        );
+      }
+
+      const hasInvoiceNames = Object.prototype.hasOwnProperty.call(
+        req.body,
+        "invoices",
+      );
+      const suppliedInvoiceNames =
+        typeof req.body.invoices === "string"
+          ? req.body.invoices
+              .split(",")
+              .map((fileName) => fileName.trim())
+              .filter(Boolean)
+          : [];
+      if (suppliedInvoiceNames.length > 10) {
+        errors.push(
+          createError(
+            "ATTACHMENT_INVALID",
+            "invoices",
+            "No more than 10 invoice filenames are allowed",
+            "up to 10 filenames",
+            suppliedInvoiceNames.length,
+          ),
+        );
+      }
+      if (hasInvoiceNames && typeof req.body.invoices !== "string") {
+        errors.push(
+          createError(
+            "ATTACHMENT_INVALID",
+            "invoices",
+            "invoices must be a comma-separated list of previously uploaded filenames",
+            "comma-separated filenames",
+            req.body.invoices,
+          ),
+        );
+      }
+      if (!suppliedInvoiceNames.length) {
+        errors.push(
+          createError("ATTACHMENT_MISSING", "invoices", "At least one previously uploaded invoice filename is required", "comma-separated filename(s)", req.body.invoices),
+        );
+      }
+      suppliedInvoiceNames.forEach((fileName, index) => {
+        const extension = path.extname(fileName).toLowerCase();
+        if (
+          path.basename(fileName) !== fileName ||
+          /[\u0000-\u001f]/.test(fileName) ||
+          ![".pdf", ".jpg", ".jpeg", ".png"].includes(extension)
+        ) {
+          errors.push(
+            createError(
+              "ATTACHMENT_INVALID",
+              `invoices[${index}]`,
+              "Invoice filename must be a basename with a PDF, JPG, JPEG, or PNG extension",
+              "invoice filename without a path",
+              fileName,
+            ),
+          );
+        }
+      });
+
+      if (errors.length) {
+        await transaction.rollback();
+        return res.status(422).json({ success: false, status: "error", errors });
+      }
+      invoiceFiles = suppliedInvoiceNames;
+
+      const numbering = await invtDB.query(
+        `SELECT prefix, session, suffix, number_length_limit
+         FROM ims_numbering
+         WHERE for_number = 'MIN'
+         FOR UPDATE`,
+        { type: invtDB.QueryTypes.SELECT, transaction },
+      );
+      if (!numbering.length) {
+        throw new Error("MIN numbering is not configured");
+      }
+      const nextSuffix = Number(numbering[0].suffix) + 1;
+      const minNumber = `${numbering[0].prefix}/${numbering[0].session}/${String(
+        nextSuffix,
+      ).padStart(Number(numbering[0].number_length_limit), "0")}`;
+      const existingMinNumber = await invtDB.query(
+        `SELECT transaction_id
+         FROM transaction_ids
+         WHERE transaction_id = :minNumber
+         LIMIT 1
+         FOR UPDATE`,
+        {
+          replacements: { minNumber },
+          type: invtDB.QueryTypes.SELECT,
+          transaction,
+        },
+      );
+      if (existingMinNumber.length) {
+        throw new Error(`Generated MIN number already exists: ${minNumber}`);
+      }
+      const minDate = moment().tz("Asia/Kolkata");
+      const insertDate = minDate.format("YYYY-MM-DD HH:mm:ss");
+
+      const vendor = vendorRows[0];
+      const gstType = String(header.gstType).toUpperCase() === "L" ? "L" : "I";
+      const helper = require("../../../helper/helper");
+      const outTransactionId = helper.getUniqueNumber();
+      for (const line of lines) {
+        const poLine = activePoLines.find(
+          (row) => String(row.ID) === String(line.lineId),
+        );
+        await invtDB.query(
+          `UPDATE po_purchase_req
+           SET po_pending_qty = po_pending_qty - :quantity,
+               po_inward_qty = COALESCE(po_inward_qty, 0) + :quantity
+           WHERE ID = :lineId
+             AND company_branch = :site
+             AND po_pending_qty >= :quantity`,
+          {
+            replacements: {
+              quantity: Number(line.quantity),
+              lineId: poLine.ID,
+              site: req.site,
+            },
+            type: invtDB.QueryTypes.UPDATE,
+            transaction,
+          },
+        );
+        const updateCount = await invtDB.query(
+          "SELECT ROW_COUNT() AS affectedRows",
+          { type: invtDB.QueryTypes.SELECT, transaction },
+        );
+        if (Number(updateCount[0].affectedRows) !== 1) {
+          throw new Error(`PO pending quantity changed for line ${poLine.ID}`);
+        }
+        await invtDB.query(
+          `INSERT INTO rm_location
+             (manual_mfg_code, in_module, in_vendor_addr, in_vendor_branch,
+              company_branch, currency_type, exchange_rate, in_gst_cgst,
+              in_gst_sgst, in_gst_igst, in_hsn_code, vendor_type,
+              components_id, in_po_rate, qty, loc_in, any_remark,
+              insert_date, insert_by, in_transaction_id,
+              in_po_transaction_id, in_po_invoice_id, invoice_date,
+              trans_type, in_vendor_name, in_gst_rate, in_gst_type,
+              is_auto_cons, rm_loc_project_id, rm_loc_cost_center,
+              eInv_applicability, ackwlg_irn, qr_status)
+           VALUES
+             (:manualMfgCode, 'IN-PO', :vendorAddress, :vendorBranch,
+              :site, :currency, :exchangeRate, :cgst,
+              :sgst, :igst, :hsn, :vendorType,
+              :componentCode, :rate, :quantity, :location, :remarks,
+              :insertDate, :insertBy, :minNumber,
+              :poNumber, :invoiceNumber, :invoiceDate,
+              'INWARD', :vendorCode, :gstRate, :gstType,
+              'N', :project, :costCenter,
+              :eInvoiceStatus, :irn, :qrStatus)`,
+          {
+            replacements: {
+              manualMfgCode: line.manualMfgCode || "--",
+              vendorAddress: poLine.po_vendor_address || "--",
+              vendorBranch: poLine.po_ven_add_id || "--",
+              site: req.site,
+              currency: poLine.po_currency,
+              exchangeRate:
+                String(poLine.po_currency) === "364907247"
+                  ? 1
+                  : Number(header.exchangeRate),
+              cgst: Number(line.cgst),
+              sgst: Number(line.sgst),
+              igst: Number(line.igst),
+              hsn: line.hsn,
+              vendorType: poLine.po_vendor_type || "v01",
+              componentCode: line.componentCode,
+              rate: Number(line.rate),
+              quantity: Number(line.quantity),
+              location: line.location,
+              remarks: String(line.remarks || header.remarks || "--").slice(
+                0,
+                1000,
+              ),
+              insertDate,
+              insertBy: apiCreator,
+              minNumber,
+              poNumber: header.poNumber,
+              invoiceNumber: header.invoiceNumber,
+              invoiceDate: header.invoiceDate,
+              vendorCode: header.vendorCode,
+              gstRate: Number(line.gstRate),
+              gstType,
+              project: poLine.po_project_name || "--",
+              costCenter: poLine.po_cost_center || "--",
+              eInvoiceStatus: vendor.ven_einvoice_status || "N",
+              irn: header.irn || "--",
+              qrStatus: header.qrScan || "--",
+            },
+            type: invtDB.QueryTypes.INSERT,
+            transaction,
+          },
+        );
+
+        if (String(line.autoConsume || "N").toUpperCase() === "Y") {
+          const { rate: existingRate, qty: existingQty } =
+            await require("../../../helper/utils/newAvgRate").newWeightedAverageRate(
+              line.componentCode,
+              null,
+              null,
+              true,
+              invtDB,
+              transaction,
+            );
+          const quantity = Number(line.quantity);
+          const autoConsumeRate =
+            existingQty + quantity > 0
+              ? (existingQty * existingRate + quantity * Number(line.rate)) /
+                (existingQty + quantity)
+              : Number(line.rate);
+          await invtDB.query(
+            `INSERT INTO rm_location
+               (company_branch, trans_type, components_id, loc_in, loc_out,
+                qty, insert_date, insert_by, in_transaction_id,
+                out_transaction_id, is_auto_cons, any_remark, in_po_rate)
+             VALUES
+               (:site, 'ISSUE', :componentCode, :destination, :source,
+                :quantity, :insertDate, :insertBy, :minNumber,
+                :outTransactionId, 'Y', :remarks, :rate)`,
+            {
+              replacements: {
+                site: req.site,
+                componentCode: line.componentCode,
+                destination: line.autoConsumeLocation,
+                source: line.location,
+                quantity,
+                insertDate: minDate
+                  .clone()
+                  .add(1, "seconds")
+                  .format("YYYY-MM-DD HH:mm:ss"),
+                insertBy: apiCreator,
+                minNumber,
+                outTransactionId,
+                remarks: String(line.remarks || header.remarks || "--").slice(
+                  0,
+                  1000,
+                ),
+                rate: Number(autoConsumeRate.toFixed(10)),
+              },
+              type: invtDB.QueryTypes.INSERT,
+              transaction,
+            },
+          );
+        }
+      }
+
+      for (const fileName of invoiceFiles) {
+        await invtDB.query(
+          `INSERT INTO ims_min_invoices
+             (min_inv_file, min_inv_by, min_inv_dt, min_min_id)
+           VALUES (:fileName, :insertBy, :insertDate, :minNumber)`,
+          {
+            replacements: {
+              fileName,
+              insertBy: apiCreator,
+              insertDate,
+              minNumber,
+            },
+            type: invtDB.QueryTypes.INSERT,
+            transaction,
+          },
+        );
+      }
+      await invtDB.query(
+        `UPDATE ims_numbering
+         SET suffix = suffix + 1
+         WHERE for_number = 'MIN'`,
+        { type: invtDB.QueryTypes.UPDATE, transaction },
+      );
+      await invtDB.query(
+        `INSERT INTO transaction_ids (transaction_id, module_type)
+         VALUES (:minNumber, 'MIN-PO')`,
+        {
+          replacements: { minNumber },
+          type: invtDB.QueryTypes.INSERT,
+          transaction,
+        },
+      );
+      await invtDB.query(
+        `INSERT INTO po_status_log
+           (po_id, min_no, po_log_status, po_log_remark,
+            insert_dt, insert_time, insert_by)
+         VALUES (:poNumber, :minNumber, '--', :approverRemark,
+                 :insertDate, :insertTime, :insertBy)`,
+        {
+          replacements: {
+            poNumber: header.poNumber,
+            minNumber,
+            approverRemark: `Approved by API caller: ${header.approver}`.slice(
+              0,
+              250,
+            ),
+            insertDate: minDate.format("YYYY-MM-DD"),
+            insertTime: minDate.format("HH:mm:ss"),
+            insertBy: apiCreator,
+          },
+          type: invtDB.QueryTypes.INSERT,
+          transaction,
+        },
+      );
+      const responseTotals = {
+        taxableValue: money2(calculated.taxableValue),
+        cgst: money2(calculated.cgst),
+        sgst: money2(calculated.sgst),
+        igst: money2(calculated.igst),
+        roundOff: money2(roundOff),
+        invoiceTotal: money2(expectedInvoiceTotal),
+      };
+      await transaction.commit();
+      return res.status(201).json({
+        success: true,
+        status: "success",
+        data: {
+          minNumber,
+          minDate: insertDate,
+          status: "posted",
+          totals: responseTotals,
+        },
+      });
+    } catch (error) {
+      if (transaction && !transaction.finished) await transaction.rollback();
+      console.error("MIN PO automation create failed:", error);
+      return res.status(500).json({
+        success: false,
+        status: "error",
+        code: "MATERIAL_IN_CREATE_FAILED",
+        message: "Material In could not be created; all database changes were rolled back",
+      });
     }
   },
 );
