@@ -4,6 +4,8 @@ const auth = require("../../../middleware/auth");
 const permission = require("../../../middleware/permission");
 const { v4: uuidv4 } = require("uuid");
 const jwt = require("jsonwebtoken");
+const moment = require("moment-timezone");
+const helper = require("../../../helper/helper");
 
 let { invtDB, otherDB } = require("../../../config/db/connection");
 
@@ -20,7 +22,7 @@ router.post("/auth/token", async (req, res) => {
     }
 
     // Validate password
-    if (client_code !== "Oakter" || password !== "%_t{u733[XcX") {
+    if (client_code !== "BROAKTRC25" || password !== "%_t{u733[XcX") {
       return res.json({
         code: 401,
         message:
@@ -33,7 +35,8 @@ router.post("/auth/token", async (req, res) => {
     const token = jwt.sign({ client_code }, process.env.TOKEN_SECRET, {
       expiresIn: "24h",
     });
-    const expiresAt = moment().add(24, "hours").format("YYYY-MM-DD HH:mm:ss");
+    const expiresAt = moment().tz("Asia/Kolkata").add(24, "hours");
+    const expiresAtValue = expiresAt.format("YYYY-MM-DD HH:mm:ss");
 
     await otherDB.query(
       `INSERT INTO tbl_api_tokens (client_code, token, expires_at)
@@ -43,7 +46,7 @@ router.post("/auth/token", async (req, res) => {
            expires_at = :expiresAt, 
            created_at = CURRENT_TIMESTAMP`,
       {
-        replacements: { client_code, token, expiresAt },
+        replacements: { client_code, token, expiresAt: expiresAtValue },
         type: otherDB.QueryTypes.INSERT,
       }
     );
@@ -52,7 +55,7 @@ router.post("/auth/token", async (req, res) => {
 
       data: {
         token,
-        expires_at: moment(expiresAt).format("DD-MM-YYYY HH:mm:ss"),
+        expires_at: expiresAt.format("DD-MM-YYYY HH:mm:ss"),
       },
     });
   } catch (error) {

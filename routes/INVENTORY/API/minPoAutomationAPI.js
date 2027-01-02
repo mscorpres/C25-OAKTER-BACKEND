@@ -4,75 +4,149 @@ const multer = require("multer");
 const path = require("path");
 const crypto = require("crypto");
 const router = express.Router();
-const { invtDB, otherDB } = require("../../../config/db/connection");
+const {
+  invtDB,
+  invtC25DB,
+  invtOakterDB,
+  otherDB,
+  otherC25DB,
+} = require("../../../config/db/connection");
+
+const hasConfiguredC25InventoryDb = Boolean(
+  invtC25DB && invtC25DB.config.database,
+);
+if (!hasConfiguredC25InventoryDb) {
+  console.warn(
+    "MIN PO API C25 database is not configured; using the primary inventory connection for C25 sites.",
+  );
+}
+
+const getInventoryDbForSite = (site) => {
+  const normalizedSite = String(site || "").trim().toUpperCase();
+  if (normalizedSite === "BROAKTRC25" || normalizedSite.includes("C25")) {
+    return hasConfiguredC25InventoryDb ? invtC25DB : invtDB;
+  }
+  if (normalizedSite.includes("ALWAR") || normalizedSite.includes("OAKTER")) {
+    return invtOakterDB;
+  }
+  return invtDB;
+};
+
+const findPoBranchesAcrossDatabases = async (poNumber) => {
+  const databases = Array.from(
+    new Set(
+      [invtDB, invtC25DB, invtOakterDB].filter(
+        (database) => database && database.config.database,
+      ),
+    ),
+  );
+  const branches = [];
+  for (const database of databases) {
+    const rows = await database.query(
+      `SELECT DISTINCT company_branch
+       FROM po_purchase_req
+       WHERE po_transaction = :poNumber
+       LIMIT 20`,
+      {
+        replacements: { poNumber: String(poNumber || "") },
+        type: database.QueryTypes.SELECT,
+      },
+    );
+    rows.forEach((row) => {
+      const branch = String(row.company_branch || "").trim();
+      if (branch && !branches.includes(branch)) branches.push(branch);
+    });
+  }
+  return branches;
+};
 
 const minPoUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024, files: 10 },
 });
 
+const getOtherDbForSite = (site) => {
+  const hasConfiguredC25OtherDb = Boolean(
+    otherC25DB && otherC25DB.config && otherC25DB.config.database,
+  );
+  const normalizedSite = String(site || "").trim().toUpperCase();
+  if (normalizedSite === "BROAKTRC25" || normalizedSite.includes("C25")) {
+    return hasConfiguredC25OtherDb ? otherC25DB : otherDB;
+  }
+  return otherDB;
+};
+
+
+
 const validateApiToken = async (req, res, next) => {
-  const authorization = req.get("Authorization");
-  if (!authorization || !authorization.startsWith("Bearer ")) {
+  const authHeader = req.header("Authorization");
+  const token =
+    authHeader && authHeader.startsWith("Bearer ")
+      ? authHeader.slice("Bearer ".length).trim()
+      : "";
+
+  if (!token) {
     return res.status(401).json({
-      success: false,
+      code: 401,
+      message: "No token provided",
       status: "error",
-      message: "A valid bearer token is required",
     });
   }
 
+  let tokenRecord;
   try {
-    const tokens = await otherDB.query(
-      `SELECT client_code
+    const currentTime = moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
+    tokenRecord = await otherDB.query(
+      `SELECT  expires_at AS expires_at_raw
        FROM tbl_api_tokens
-       WHERE token = :token AND expires_at > :currentTime
+       WHERE token = :token
+         AND expires_at > :currentTime
        LIMIT 1`,
       {
-        replacements: {
-          token: authorization.slice(7),
-          currentTime: moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss"),
-        },
+        replacements: { token, currentTime },
+        // logging: false,
         type: otherDB.QueryTypes.SELECT,
       },
     );
-
-    if (!tokens.length) {
-      return res.status(401).json({
-        success: false,
-        status: "error",
-        message: "Invalid or expired API token",
-      });
-    }
-
-    req.apiClientCode = tokens[0].client_code;
-    return next();
+    console.log(`Token validation query executed for token: ${tokenRecord}`);
   } catch (error) {
-    console.error("MIN PO API token validation failed:", error);
+    console.error("Error validating API token:", error);
     return res.status(500).json({
-      success: false,
+      code: 500,
+      message: "Token validation failed due to a server/database error",
       status: "error",
-      message: "Unable to validate API token",
     });
   }
+
+  if (!tokenRecord.length) {
+    return res.status(401).json({
+      code: 401,
+      message: "Invalid OR the token has been expiredssssssssssssssssssss",
+      status: "error",
+    });
+  }
+
+  req.client_code = tokenRecord[0].client_code;
+  req.apiClientCode = tokenRecord[0].client_code;
+  return next();
 };
 
 const validateSite = (req, res, next) => {
   const site = req.query.site;
-  const authorizedBranch = req.get("company-branch");
 
-  if (!site || !authorizedBranch) {
+  if (!site) {
     return res.status(400).json({
       success: false,
       status: "error",
-      message: "site query parameter and company-branch header are required",
+      message: "site query parameter is required",
     });
   }
 
-  if (String(site) !== String(authorizedBranch) || site === "0") {
+  if (String(site) === "0") {
     return res.status(403).json({
       success: false,
       status: "error",
-      message: "The requested site must match the company-branch header",
+      message: "The requested site is invalid",
     });
   }
 
@@ -119,13 +193,14 @@ const hasNumericValue = (value) =>
 
 router.get(
   "/min-po-automation/po",
-  // validateApiToken,
+  validateApiToken,
   validateSite,
   async (req, res) => {
     if (!requiredQuery(req, res, ["poNumber"])) return;
 
     try {
-      const rows = await invtDB.query(
+      const inventoryDb = getInventoryDbForSite(req.site);
+      const rows = await inventoryDb.query(
         `SELECT
            po.ID AS line_id,
            po.po_transaction,
@@ -141,6 +216,7 @@ router.get(
            po.po_project_name,
            project.project_description,
            po.po_part_no,
+           component.component_key AS resolved_component_key,
            component.c_part_no,
            component.c_name,
            po.po_hsncode,
@@ -159,7 +235,16 @@ router.get(
          LEFT JOIN project_master AS project
            ON project.project_name = po.po_project_name
          LEFT JOIN components AS component
-           ON component.component_key = po.po_part_no
+           ON component.component_key = COALESCE(
+             (SELECT matched_component.component_key
+              FROM components AS matched_component
+              WHERE matched_component.component_key = po.po_part_no
+              LIMIT 1),
+             (SELECT matched_component.component_key
+              FROM components AS matched_component
+              WHERE matched_component.ID = po.po_part_no
+              LIMIT 1)
+           )
          LEFT JOIN units
            ON units.units_id = component.c_uom
          LEFT JOIN (
@@ -173,14 +258,17 @@ router.get(
            GROUP BY in_po_transaction_id, components_id
          ) AS receipts
            ON receipts.in_po_transaction_id = po.po_transaction
-          AND receipts.components_id = po.po_part_no
+          AND receipts.components_id = COALESCE(
+            component.component_key,
+            po.po_part_no
+          )
          WHERE po.company_branch = :site
            AND po.po_transaction = :poNumber
            AND po.po_part_status = 'ACTIVE'
          ORDER BY po.ID`,
         {
           replacements: { site: req.site, poNumber: req.query.poNumber.trim() },
-          type: invtDB.QueryTypes.SELECT,
+          type: inventoryDb.QueryTypes.SELECT,
         },
       );
 
@@ -227,8 +315,8 @@ router.get(
             const orderedQty = Number(row.po_order_qty) || 0;
             const receivedQty = Number(row.received_qty) || 0;
             return {
-              lineId: row.line_id,
-              componentCode: row.po_part_no,
+              // lineId: row.line_id,
+              componentCode: row.resolved_component_key || row.po_part_no,
               partNo: row.c_part_no,
               description: row.c_name,
               hsn: row.po_hsncode,
@@ -251,7 +339,7 @@ router.get(
 
 router.get(
   "/min-po-automation/vendors",
-  // validateApiToken,
+  validateApiToken,
   validateSite,
   async (req, res) => {
     const hasValue = (field) =>
@@ -369,14 +457,28 @@ router.get(
   validateSite,
   async (req, res) => {
     try {
-      const allotments = await invtDB.query(
+      const inventoryDb = getInventoryDbForSite(req.site);
+      const locationType = String(req.query.type || "RM").trim().toUpperCase();
+      if (!["RM", "CONS"].includes(locationType)) {
+        return res.status(400).json({
+          success: false,
+          status: "error",
+          message: "type must be RM or CONS",
+        });
+      }
+      const allotments = await inventoryDb.query(
         `SELECT locations
          FROM location_allotted
          WHERE loc_all_key = :locationKey
          LIMIT 1`,
         {
-          replacements: { locationKey: "20220212103028" },
-          type: invtDB.QueryTypes.SELECT,
+          replacements: {
+            locationKey:
+              locationType === "CONS"
+                ? "20220913142318"
+                : "20220212103028",
+          },
+          type: inventoryDb.QueryTypes.SELECT,
         },
       );
 
@@ -386,6 +488,7 @@ router.get(
           status: "success",
           data: {
             site: req.site,
+            type: locationType,
             componentCode: req.query.componentCode || null,
             componentSpecificRestrictionsAvailable: false,
             locations: [],
@@ -404,6 +507,7 @@ router.get(
           status: "success",
           data: {
             site: req.site,
+            type: locationType,
             componentCode: req.query.componentCode || null,
             componentSpecificRestrictionsAvailable: false,
             locations: [],
@@ -411,7 +515,7 @@ router.get(
         });
       }
 
-      const locations = await invtDB.query(
+      const locations = await inventoryDb.query(
         `SELECT
            location_key,
            loc_name,
@@ -419,15 +523,15 @@ router.get(
            loc_for
          FROM location_main
          WHERE location_key IN (:locationKeys)
-           AND loc_status = 'ACTIVE'
-           AND company_branch = :site
+         AND loc_status = 'ACTIVE'
+         ${locationType === "RM" ? "AND company_branch = :site" : ""}
          ORDER BY loc_name`,
         {
           replacements: {
             locationKeys: allowedLocationKeys,
-            site: req.site,
+          ...(locationType === "RM" ? { site: req.site } : {}),
           },
-          type: invtDB.QueryTypes.SELECT,
+          type: inventoryDb.QueryTypes.SELECT,
         },
       );
 
@@ -435,6 +539,7 @@ router.get(
         success: true,
         status: "success",
         data: {
+          type: locationType,
           locations: locations.map((location) => ({
             code: location.location_key,
             name: location.loc_name,
@@ -838,6 +943,7 @@ const invoiceKey = (site, vendorCode, invoiceNumber, invoiceDate) =>
   );
 
 const normalizeLegacyMinPayload = async (body, site, apiCreator) => {
+  const inventoryDb = getInventoryDbForSite(site);
   const arrayFields = [
     "component",
     "qty",
@@ -896,7 +1002,7 @@ const normalizeLegacyMinPayload = async (body, site, apiCreator) => {
         createError(
           "NOT_AUTHORISED",
           "companybranch",
-          "Payload companybranch must match the site query and company-branch header",
+          "Payload companybranch must match the site query parameter",
           site,
           body.companybranch,
         ),
@@ -904,7 +1010,7 @@ const normalizeLegacyMinPayload = async (body, site, apiCreator) => {
     };
   }
 
-  const poRows = await invtDB.query(
+  const poRows = await inventoryDb.query(
     `SELECT *
      FROM po_purchase_req
      WHERE company_branch = :site
@@ -913,20 +1019,11 @@ const normalizeLegacyMinPayload = async (body, site, apiCreator) => {
      ORDER BY ID`,
     {
       replacements: { site, poNumber: String(body.poid || "") },
-      type: invtDB.QueryTypes.SELECT,
+      type: inventoryDb.QueryTypes.SELECT,
     },
   );
   if (!poRows.length) {
-    const otherSitePo = await invtDB.query(
-      `SELECT company_branch
-       FROM po_purchase_req
-       WHERE po_transaction = :poNumber
-       LIMIT 1`,
-      {
-        replacements: { poNumber: String(body.poid || "") },
-        type: invtDB.QueryTypes.SELECT,
-      },
-    );
+    const otherSitePo = await findPoBranchesAcrossDatabases(body.poid);
     return {
       errors: [
         createError(
@@ -936,7 +1033,7 @@ const normalizeLegacyMinPayload = async (body, site, apiCreator) => {
             ? "PO does not belong to the requested site"
             : "PO was not found",
           otherSitePo.length
-            ? otherSitePo.map((row) => row.company_branch)
+            ? otherSitePo
             : "existing PO number",
           body.poid,
         ),
@@ -944,7 +1041,7 @@ const normalizeLegacyMinPayload = async (body, site, apiCreator) => {
     };
   }
   const po = poRows[0];
-  const vendorAddresses = await invtDB.query(
+  const vendorAddresses = await inventoryDb.query(
     `SELECT ven_add_gst
      FROM ven_address_detail
      WHERE ven_id = :vendorCode
@@ -955,7 +1052,7 @@ const normalizeLegacyMinPayload = async (body, site, apiCreator) => {
         vendorCode: po.po_vendor_reg_id,
         vendorAddress: po.po_ven_add_id,
       },
-      type: invtDB.QueryTypes.SELECT,
+      type: inventoryDb.QueryTypes.SELECT,
     },
   );
   let siteStateCode = "";
@@ -1247,11 +1344,27 @@ router.post(
         payload = normalized.payload;
       } catch (error) {
         console.error("MIN PO API legacy payload normalization failed:", error);
-        return res.status(500).json({
+        const errorCode =
+          error &&
+          (error.code ||
+            (error.original && error.original.code) ||
+            (error.parent && error.parent.code));
+        const databaseUnavailable = [
+          "EHOSTUNREACH",
+          "ECONNREFUSED",
+          "ETIMEDOUT",
+          "ECONNRESET",
+          "ER_NO_DB_ERROR",
+        ].includes(errorCode);
+        return res.status(databaseUnavailable ? 503 : 500).json({
           success: false,
           status: "error",
-          code: "MATERIAL_IN_CREATE_FAILED",
-          message: "Legacy Material In payload could not be normalized",
+          code: databaseUnavailable
+            ? "DATABASE_UNAVAILABLE"
+            : "MATERIAL_IN_CREATE_FAILED",
+          message: databaseUnavailable
+            ? "Inventory database is unavailable; retry shortly or contact support."
+            : "Legacy Material In payload could not be normalized",
         });
       }
     } else {
@@ -1273,6 +1386,7 @@ router.post(
     const header = payload && payload.header;
     const lines = payload && payload.lines;
     const apiCreator = "CRN8527467";
+    const invtDB = getInventoryDbForSite(req.site);
     const errors = [];
     if (!header || !Array.isArray(lines) || !lines.length) {
       errors.push(
@@ -1289,113 +1403,39 @@ router.post(
       return res.status(422).json({ success: false, status: "error", errors });
     }
 
+    const suppliedOutLocations =
+      payload.out_location !== undefined
+        ? payload.out_location
+        : req.body.out_location;
+    lines.forEach((line, index) => {
+      if (suppliedOutLocations !== undefined) {
+        const outLocation = Array.isArray(suppliedOutLocations)
+          ? suppliedOutLocations[index]
+          : suppliedOutLocations;
+        const hasOutLocation =
+          outLocation !== undefined &&
+          outLocation !== null &&
+          String(outLocation).trim() !== "" &&
+          String(outLocation) !== "0";
+        line.autoConsume = hasOutLocation ? "Y" : "N";
+        line.autoConsumeLocation = hasOutLocation
+          ? String(outLocation)
+          : undefined;
+      } else if (line.autoConsume === undefined) {
+        line.autoConsume = line.autoConsumeLocation ? "Y" : "N";
+      }
+    });
+
     if (String(header.site || "") !== String(req.site)) {
       errors.push(
         createError(
           "NOT_AUTHORISED",
           "header.site",
-          "Payload site must match the site query and company-branch header",
+          "Payload site must match the site query parameter",
           req.site,
           header.site,
         ),
       );
-    }
-    let siteStateCodes;
-    let openPeriods;
-    let apiSiteAccess;
-    try {
-      siteStateCodes = JSON.parse(
-        process.env.MIN_PO_SITE_STATE_CODES || "{}",
-      );
-      openPeriods = JSON.parse(process.env.MIN_PO_OPEN_PERIODS || "{}");
-      apiSiteAccess = JSON.parse(process.env.MIN_PO_API_SITE_ACCESS || "{}");
-
-      console.log("MIN PO API site state codes:", siteStateCodes, "MIN PO API open periods:", openPeriods, "MIN PO API site access:", apiSiteAccess);
-
-    } catch (error) {
-      console.error("MIN PO API site/access/period configuration is invalid:==================================================", error);
-      return res.status(503).json({
-        success: false,
-        status: "error",
-        code: "CREATE_API_NOT_CONFIGURED",
-        message:
-          "MIN_PO_SITE_STATE_CODES, MIN_PO_OPEN_PERIODS, and MIN_PO_API_SITE_ACCESS must be valid JSON",
-      });
-    }
-    if (
-      !siteStateCodes ||
-      typeof siteStateCodes !== "object" ||
-      Array.isArray(siteStateCodes) ||
-      !openPeriods ||
-      typeof openPeriods !== "object" ||
-      Array.isArray(openPeriods) ||
-      !apiSiteAccess ||
-      typeof apiSiteAccess !== "object" ||
-      Array.isArray(apiSiteAccess)
-    ) {
-      return res.status(503).json({
-        success: false,
-        status: "error",
-        code: "CREATE_API_NOT_CONFIGURED",
-        message:
-          "MIN_PO_SITE_STATE_CODES, MIN_PO_OPEN_PERIODS, and MIN_PO_API_SITE_ACCESS must be JSON objects",
-      });
-    }
-    const permittedSites = apiSiteAccess[apiCreator];
-    if (!Array.isArray(permittedSites)) {
-      return res.status(503).json({
-        success: false,
-        status: "error",
-        code: "CREATE_API_NOT_CONFIGURED",
-        message: "API client site permissions are not configured",
-      });
-    }
-    if (!permittedSites.map(String).includes(String(req.site))) {
-      return res.status(403).json({
-        success: false,
-        status: "error",
-        errors: [
-          createError(
-            "NOT_AUTHORISED",
-            "site",
-            "API client is not permitted to create Material In for this site",
-            permittedSites,
-            req.site,
-          ),
-        ],
-      });
-    }
-    const configuredSiteState = String(siteStateCodes[req.site] || "");
-    const siteStateCode = configuredSiteState.padStart(2, "0");
-    if (!/^\d{1,2}$/.test(configuredSiteState)) {
-      return res.status(503).json({
-        success: false,
-        status: "error",
-        code: "CREATE_API_NOT_CONFIGURED",
-        message: "No GST state code is configured for this site",
-      });
-    }
-    if (!Array.isArray(openPeriods[req.site])) {
-      return res.status(503).json({
-        success: false,
-        status: "error",
-        code: "CREATE_API_NOT_CONFIGURED",
-        message: "Open accounting periods are not configured for this site",
-      });
-    }
-    if (
-      openPeriods[req.site].some(
-        (period) =>
-          typeof period !== "string" ||
-          !moment(period, "YYYY-MM", true).isValid(),
-      )
-    ) {
-      return res.status(503).json({
-        success: false,
-        status: "error",
-        code: "CREATE_API_NOT_CONFIGURED",
-        message: "Open periods must use YYYY-MM format",
-      });
     }
     [
       "poNumber",
@@ -1460,9 +1500,14 @@ router.post(
         createError(
           "FIELD_INVALID",
           "header.invoiceDate",
-          "Invoice date must use YYYY-MM-DD format",
-          "YYYY-MM-DD",
-          header.invoiceDate,
+          "Invoice date must use DD-MM-YYYY format",
+          "DD-MM-YYYY",
+          (() => {
+            const displayDate = moment(header.invoiceDate, ["DD-MM-YYYY", "YYYY-MM-DD"], true);
+            return displayDate.isValid()
+              ? displayDate.format("DD-MM-YYYY")
+              : header.invoiceDate;
+          })(),
         ),
       );
     } else {
@@ -1472,8 +1517,8 @@ router.post(
             "DATE_FUTURE",
             "header.invoiceDate",
             "Invoice date cannot be in the future",
-            moment().tz("Asia/Kolkata").format("YYYY-MM-DD"),
-            header.invoiceDate,
+            moment().tz("Asia/Kolkata").format("DD-MM-YYYY"),
+            parsedInvoiceDate.format("DD-MM-YYYY"),
           ),
         );
       }
@@ -1622,11 +1667,21 @@ router.post(
     try {
       transaction = await invtDB.transaction();
       const poRows = await invtDB.query(
-        `SELECT *
-         FROM po_purchase_req
-         WHERE company_branch = :site
-           AND po_transaction = :poNumber
-         ORDER BY ID
+        `SELECT po.*,
+                COALESCE(
+                  (SELECT component.component_key
+                   FROM components AS component
+                   WHERE component.component_key = po.po_part_no
+                   LIMIT 1),
+                  (SELECT component.component_key
+                   FROM components AS component
+                   WHERE component.ID = po.po_part_no
+                   LIMIT 1)
+                ) AS resolved_component_key
+         FROM po_purchase_req AS po
+         WHERE po.company_branch = :site
+           AND po.po_transaction = :poNumber
+         ORDER BY po.ID
          FOR UPDATE`,
         {
           replacements: { site: req.site, poNumber: header.poNumber },
@@ -1635,17 +1690,7 @@ router.post(
         },
       );
       if (!poRows.length) {
-        const otherSitePo = await invtDB.query(
-          `SELECT company_branch
-           FROM po_purchase_req
-           WHERE po_transaction = :poNumber
-           LIMIT 1`,
-          {
-            replacements: { poNumber: header.poNumber },
-            type: invtDB.QueryTypes.SELECT,
-            transaction,
-          },
-        );
+        const otherSitePo = await findPoBranchesAcrossDatabases(header.poNumber);
         errors.push(
           createError(
             otherSitePo.length ? "PO_SITE_MISMATCH" : "PO_NOT_FOUND",
@@ -1654,7 +1699,7 @@ router.post(
               ? "PO does not belong to the requested site"
               : "PO was not found",
             otherSitePo.length
-              ? otherSitePo.map((row) => row.company_branch)
+              ? otherSitePo
               : "existing PO number",
             header.poNumber,
           ),
@@ -1773,7 +1818,17 @@ router.post(
           ),
         );
       }
-      const poDate = moment(po.po_insert_date);
+      const poDateSource = po.po_full_date || po.po_insert_date;
+      const poDate = moment(
+        poDateSource,
+        [
+          "YYYY-MM-DD HH:mm:ss",
+          "YYYY-MM-DD",
+          "DD-MM-YYYY",
+          "DD-MM-YYYY HH:mm:ss",
+        ],
+        true,
+      );
       if (
         parsedInvoiceDate.isValid() &&
         (!poDate.isValid() || parsedInvoiceDate.isBefore(poDate, "day"))
@@ -1783,8 +1838,8 @@ router.post(
             "DATE_BEFORE_PO",
             "header.invoiceDate",
             "Invoice date cannot be before the PO insert date",
-            poDate.isValid() ? poDate.format("YYYY-MM-DD") : "valid PO insert date",
-            header.invoiceDate,
+            poDate.isValid() ? poDate.format("DD-MM-YYYY") : "valid PO insert date",
+            parsedInvoiceDate.format("DD-MM-YYYY"),
           ),
         );
       }
@@ -1832,38 +1887,6 @@ router.post(
           ),
         );
       }
-      const vendorAddress = vendorRows.find(
-        (row) =>
-          String(row.ven_add_gst || "").trim().toUpperCase() ===
-          String(header.gstin).trim().toUpperCase(),
-      );
-      const vendorState = String(
-        vendorAddress ? vendorAddress.ven_state || "" : "",
-      )
-        .trim()
-        .padStart(2, "0");
-      const placeOfSupply = String(header.placeOfSupply).trim().padStart(2, "0");
-      if (
-        !/^\d{2}$/.test(vendorState) ||
-        !/^\d{2}$/.test(placeOfSupply) ||
-        placeOfSupply !== siteStateCode ||
-        (intraState && vendorState !== siteStateCode) ||
-        (interState && vendorState === siteStateCode)
-      ) {
-        errors.push(
-          createError(
-            "GST_TYPE_MISMATCH",
-            "header.gstType",
-            "GST type and place of supply do not match the configured site state",
-            {
-              siteStateCode,
-              vendorStateCode: vendorAddress ? vendorAddress.ven_state : null,
-              gstType: vendorState === siteStateCode ? "L" : "I",
-            },
-            { gstType: header.gstType, placeOfSupply: header.placeOfSupply },
-          ),
-        );
-      }
       if (errors.length) {
         await transaction.rollback();
         return res.status(422).json({ success: false, status: "error", errors });
@@ -1880,8 +1903,8 @@ router.post(
             "DATE_PERIOD_CLOSED",
             "header.invoiceDate",
             "Invoice date is outside the current financial year",
-            `on or after ${financialYearStart.format("YYYY-MM-DD")}`,
-            header.invoiceDate,
+            `on or after ${financialYearStart.format("DD-MM-YYYY")}`,
+            parsedInvoiceDate.format("DD-MM-YYYY"),
           ),
         );
         await transaction.rollback();
@@ -1911,28 +1934,19 @@ router.post(
         await transaction.rollback();
         return res.status(422).json({ success: false, status: "error", errors });
       }
-      const invoiceMonth = parsedInvoiceDate.format("YYYY-MM");
-      if (!openPeriods[req.site].includes(invoiceMonth)) {
-        errors.push(
-          createError(
-            "DATE_PERIOD_CLOSED",
-            "header.invoiceDate",
-            "Invoice date is not in an open accounting period for this site",
-            openPeriods[req.site],
-            invoiceMonth,
-          ),
-        );
-        await transaction.rollback();
-        return res.status(422).json({ success: false, status: "error", errors });
-      }
-
       const usedLines = new Set();
+      const activeRmLocations = new Set();
+      const activeConsumptionLocations = new Set();
       const calculated = { taxableValue: 0, cgst: 0, sgst: 0, igst: 0 };
       for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index] || {};
         const field = `lines[${index}]`;
+        const hasLineId =
+          line.lineId !== undefined &&
+          line.lineId !== null &&
+          String(line.lineId).trim() !== "";
         if (
-          !Number.isInteger(Number(line.lineId)) ||
+          (hasLineId && !Number.isInteger(Number(line.lineId))) ||
           typeof line.componentCode !== "string" ||
           line.componentCode.trim() === "" ||
           line.componentCode.length > 100 ||
@@ -1973,26 +1987,104 @@ router.post(
             ),
           );
         }
-        const poLine = activePoLines.find(
-          (candidate) =>
-            String(candidate.ID) === String(line.lineId) &&
-            String(candidate.po_part_no) === String(line.componentCode),
+        const requestedComponentCode = String(line.componentCode);
+        const components = await invtDB.query(
+          `SELECT component_key, c_name, c_hsn, c_gst, c_is_enabled
+           FROM components
+           WHERE component_key = :componentCode
+              OR ID = :componentCode
+              OR c_part_no = :componentCode
+              OR c_new_part_no = :componentCode
+           ORDER BY (component_key = :componentCode) DESC,
+                    (ID = :componentCode) DESC
+           LIMIT 1`,
+          {
+            replacements: { componentCode: requestedComponentCode },
+            type: invtDB.QueryTypes.SELECT,
+            transaction,
+          },
         );
-        if (!poLine || usedLines.has(String(line.lineId))) {
-          errors.push(
-            createError(
-              "LINE_NOT_ON_PO",
-              `${field}.lineId`,
-              "Line id and component must identify a unique active PO line",
-              activePoLines.map((row) => ({
-                lineId: row.ID,
-                componentCode: row.po_part_no,
-              })),
-              { lineId: line.lineId, componentCode: line.componentCode },
-            ),
-          );
+        const component = components[0];
+        if (!component || component.c_is_enabled !== "Y") {
+          errors.push({
+            code: "LINE_NOT_ON_PO",
+            field: `${field}.componentCode`,
+            message: `Component "${
+              component && component.c_name
+                ? component.c_name
+                : "Unknown component"
+            }" is not active or could not be found.`,
+          });
           continue;
         }
+
+        const matchingPoLines = activePoLines.filter(
+          (candidate) =>
+            String(candidate.resolved_component_key || candidate.po_part_no) ===
+              String(component.component_key) &&
+            (!hasLineId || String(candidate.ID) === String(line.lineId)),
+        );
+        const poLine =
+          matchingPoLines.length === 1 ? matchingPoLines[0] : null;
+        if (
+          !poLine ||
+          usedLines.has(String(poLine ? poLine.ID : line.lineId))
+        ) {
+          const poComponentKeys = Array.from(
+            new Set(
+              activePoLines.map((row) =>
+                String(row.resolved_component_key || row.po_part_no),
+              ),
+            ),
+          );
+          const poComponents = poComponentKeys.length
+            ? await invtDB.query(
+                `SELECT component_key, ID, c_name
+                 FROM components
+                 WHERE component_key IN (:componentKeys)
+                    OR ID IN (:componentKeys)`,
+                {
+                  replacements: { componentKeys: poComponentKeys },
+                  type: invtDB.QueryTypes.SELECT,
+                  transaction,
+                },
+              )
+            : [];
+          const componentNameByCode = new Map();
+          poComponents.forEach((poComponent) => {
+            const name = String(poComponent.c_name || "Unknown component");
+            componentNameByCode.set(String(poComponent.component_key), name);
+            componentNameByCode.set(String(poComponent.ID), name);
+          });
+          const poComponentNames = Array.from(
+            new Set(
+              activePoLines.map(
+                (row) =>
+                  componentNameByCode.get(
+                    String(row.resolved_component_key || row.po_part_no),
+                  ) || "Unknown component",
+              ),
+            ),
+          );
+          const componentIsOnPo = activePoLines.some(
+            (row) =>
+              String(row.resolved_component_key || row.po_part_no) ===
+              String(component.component_key),
+          );
+          const message = componentIsOnPo
+            ? `Component "${component.c_name || "Unknown component"}" appears on this PO, but a unique PO line could not be identified.`
+            : `Component "${component.c_name || "Unknown component"}" is not on this PO. PO component(s): ${poComponentNames
+                .map((name) => `"${name}"`)
+                .join(", ")}.`;
+          errors.push({
+            code: "LINE_NOT_ON_PO",
+            field: `${field}.componentCode`,
+            message,
+          });
+          continue;
+        }
+        line.lineId = poLine.ID;
+        line.componentCode = component.component_key;
         if (String(poLine.approval_status || "") !== "A") {
           errors.push(
             createError(
@@ -2068,35 +2160,22 @@ router.post(
             ),
           );
         }
-        const components = await invtDB.query(
-          `SELECT c_hsn, c_gst, c_is_enabled
-           FROM components
-           WHERE component_key = :componentCode
-           LIMIT 1`,
-          {
-            replacements: { componentCode: line.componentCode },
-            type: invtDB.QueryTypes.SELECT,
-            transaction,
-          },
-        );
-        const component = components[0];
-        if (!component || component.c_is_enabled !== "Y") {
+        const receivedHsn = String(line.hsn).replace(/\D/g, "");
+        const poHsn = String(poLine.po_hsncode || "").replace(/\D/g, "");
+        if (receivedHsn !== poHsn) {
           errors.push(
-            createError("LINE_NOT_ON_PO", `${field}.componentCode`, "Component is not active", "active component", line.componentCode),
-          );
-        } else if (
-          String(String(line.hsn).replace(/\D/g, "")) !==
-            String(String(poLine.po_hsncode || "").replace(/\D/g, "")) ||
-          String(String(line.hsn).replace(/\D/g, "")) !==
-            String(String(component.c_hsn || "").replace(/\D/g, ""))
-        ) {
-          errors.push(
-            createError("HSN_MISMATCH", `${field}.hsn`, "HSN must match the PO and item master", poLine.po_hsncode, line.hsn),
+            createError(
+              "HSN_MISMATCH",
+              `${field}.hsn`,
+              "HSN must match the PO",
+              poLine.po_hsncode,
+              line.hsn,
+            ),
           );
         }
         if (
-          component &&
-          Number(line.gstRate) !== Number(component.c_gst)
+          hasNumericValue(component.c_gst) &&
+          Math.abs(Number(line.gstRate) - Number(component.c_gst)) > 0.000001
         ) {
           errors.push(
             createError(
@@ -2109,7 +2188,7 @@ router.post(
           );
         }
         const locationRows = await invtDB.query(
-          `SELECT location_key
+          `SELECT location_key, loc_name
            FROM location_main
            WHERE location_key = :location
              AND company_branch = :site
@@ -2124,9 +2203,28 @@ router.post(
           },
         );
         if (!locationRows.length) {
-          errors.push(
-            createError("LOCATION_INVALID", `${field}.location`, "Location must be active for the site", req.site, line.location),
+          const namedLocations = await invtDB.query(
+            `SELECT loc_name
+             FROM location_main
+             WHERE location_key = :location
+             LIMIT 1`,
+            {
+              replacements: { location: line.location },
+              type: invtDB.QueryTypes.SELECT,
+              transaction,
+            },
           );
+          errors.push({
+            code: "LOCATION_INVALID",
+            field: `${field}.location`,
+            message: `Location "${
+              namedLocations[0] && namedLocations[0].loc_name
+                ? namedLocations[0].loc_name
+                : "Unknown location"
+            }" must be active for ${req.site}.`,
+          });
+        } else {
+          activeRmLocations.add(String(line.location));
         }
 
         const taxable = Number(line.taxableValue);
@@ -2141,7 +2239,7 @@ router.post(
           !hasNumericValue(line.taxableValue) ||
           !Number.isFinite(taxable) ||
           taxable < 0 ||
-          Math.abs(taxable - expectedTaxable) > 0.01
+          money2(taxable) !== money2(expectedTaxable)
         ) {
           errors.push(
             createError("AMOUNT_MISMATCH", `${field}.taxableValue`, "Taxable value must equal quantity times rate", money2(expectedTaxable), line.taxableValue),
@@ -2151,9 +2249,9 @@ router.post(
           !hasNumericValue(line.cgst) ||
           !hasNumericValue(line.sgst) ||
           !hasNumericValue(line.igst) ||
-          Math.abs(Number(line.cgst) - expectedCgst) > 0.01 ||
-          Math.abs(Number(line.sgst) - expectedSgst) > 0.01 ||
-          Math.abs(Number(line.igst) - expectedIgst) > 0.01
+          money2(Number(line.cgst)) !== expectedCgst ||
+          money2(Number(line.sgst)) !== expectedSgst ||
+          money2(Number(line.igst)) !== expectedIgst
         ) {
           errors.push(
             createError("TAX_MISMATCH", `${field}.cgst/sgst/igst`, "Line tax does not match taxable value and GST type", { cgst: expectedCgst, sgst: expectedSgst, igst: expectedIgst }, { cgst: line.cgst, sgst: line.sgst, igst: line.igst }),
@@ -2170,26 +2268,43 @@ router.post(
             );
           } else {
             const autoLocation = await invtDB.query(
-              `SELECT location_key
+              `SELECT location_key, loc_name
                FROM location_main
                WHERE location_key = :location
-                 AND company_branch = :site
                  AND loc_status = 'ACTIVE'
-                 AND loc_type = '1'
-                 AND loc_for = 'INVT'
                LIMIT 1`,
               {
                 replacements: {
                   location: line.autoConsumeLocation,
-                  site: req.site,
                 },
                 type: invtDB.QueryTypes.SELECT,
                 transaction,
               },
             );
             if (!autoLocation.length) {
-              errors.push(
-                createError("LOCATION_INVALID", `${field}.autoConsumeLocation`, "Auto-consume destination must be active for the site", req.site, line.autoConsumeLocation),
+              const namedLocations = await invtDB.query(
+                `SELECT loc_name
+                 FROM location_main
+                 WHERE location_key = :location
+                 LIMIT 1`,
+                {
+                  replacements: { location: line.autoConsumeLocation },
+                  type: invtDB.QueryTypes.SELECT,
+                  transaction,
+                },
+              );
+              errors.push({
+                code: "LOCATION_INVALID",
+                field: `${field}.autoConsumeLocation`,
+                message: `Auto-consume location "${
+                  namedLocations[0] && namedLocations[0].loc_name
+                    ? namedLocations[0].loc_name
+                    : "Unknown location"
+                }" must be active for ${req.site}.`,
+              });
+            } else {
+              activeConsumptionLocations.add(
+                String(line.autoConsumeLocation),
               );
             }
           }
@@ -2220,82 +2335,173 @@ router.post(
         calculated.sgst +
         calculated.igst +
         roundOff;
-      if (
-        Math.abs(Number(totals.taxableValue) - calculated.taxableValue) > 0.01 ||
-        Math.abs(Number(totals.cgst) - calculated.cgst) > 0.01 ||
-        Math.abs(Number(totals.sgst) - calculated.sgst) > 0.01 ||
-        Math.abs(Number(totals.igst) - calculated.igst) > 0.01
-      ) {
-        errors.push(
-          createError("AMOUNT_MISMATCH", "header.totals", "Header totals must match line totals", calculated, totals),
-        );
-      }
-      if (Math.abs(roundOff) > 1 || Math.abs(Number(totals.invoiceTotal) - expectedInvoiceTotal) > 0.01) {
-        errors.push(
-          createError("TOTAL_MISMATCH", "header.totals.invoiceTotal", "Invoice total must equal line totals plus round-off of at most 1.00", money2(expectedInvoiceTotal), totals.invoiceTotal),
-        );
+      const hasUnmatchedPoLine = errors.some(
+        (error) => error.code === "LINE_NOT_ON_PO",
+      );
+      if (!hasUnmatchedPoLine) {
+        if (
+          money2(Number(totals.taxableValue)) !==
+            money2(calculated.taxableValue) ||
+          money2(Number(totals.cgst)) !== money2(calculated.cgst) ||
+          money2(Number(totals.sgst)) !== money2(calculated.sgst) ||
+          money2(Number(totals.igst)) !== money2(calculated.igst)
+        ) {
+          errors.push(
+            createError(
+              "AMOUNT_MISMATCH",
+              "header.totals",
+              "Header totals must match line totals",
+              calculated,
+              totals,
+            ),
+          );
+        }
+        if (
+          Math.abs(roundOff) > 1 ||
+          money2(Number(totals.invoiceTotal)) !==
+            money2(expectedInvoiceTotal)
+        ) {
+          errors.push(
+            createError(
+              "TOTAL_MISMATCH",
+              "header.totals.invoiceTotal",
+              "Invoice total must equal line totals plus round-off, which cannot exceed 1.00",
+              money2(expectedInvoiceTotal),
+              totals.invoiceTotal,
+            ),
+          );
+        }
       }
 
-      const locationAllotments = await invtDB.query(
-        `SELECT locations, branch_locations
-         FROM location_allotted
-         WHERE loc_all_key = '20220212151405'
-         LIMIT 1`,
-        { type: invtDB.QueryTypes.SELECT, transaction },
-      );
-      if (locationAllotments.length) {
-        let allowedCsv = locationAllotments[0].locations || "";
-        if (locationAllotments[0].branch_locations) {
-          try {
-            const branchLocations = JSON.parse(
-              locationAllotments[0].branch_locations,
-            );
-            allowedCsv = branchLocations[req.site] || allowedCsv;
-          } catch (error) {
-            errors.push(
-              createError(
-                "LOCATION_INVALID",
-                "lines.location",
-                "Material In branch location allow-list is invalid",
-                "valid location allow-list JSON",
-                locationAllotments[0].branch_locations,
-              ),
-            );
-          }
+      const [rmLocationAllotments, consumptionLocationAllotments] =
+        await Promise.all([
+          invtDB.query(
+            `SELECT locations, branch_locations
+             FROM location_allotted
+             WHERE loc_all_key = '20220212103028'
+             LIMIT 1`,
+            { type: invtDB.QueryTypes.SELECT, transaction },
+          ),
+          invtDB.query(
+            `SELECT locations
+             FROM location_allotted
+             WHERE loc_all_key = '20220913142318'
+             LIMIT 1`,
+            { type: invtDB.QueryTypes.SELECT, transaction },
+          ),
+        ]);
+      let rmLocationCsv =
+        rmLocationAllotments.length ? rmLocationAllotments[0].locations : "";
+      if (
+        rmLocationAllotments.length &&
+        rmLocationAllotments[0].branch_locations
+      ) {
+        try {
+          const branchLocations = JSON.parse(
+            rmLocationAllotments[0].branch_locations,
+          );
+          rmLocationCsv = branchLocations[req.site] || rmLocationCsv;
+        } catch (error) {
+          errors.push({
+            code: "LOCATION_INVALID",
+            field: "lines.location",
+            message:
+              "Material In location configuration is invalid; contact the administrator.",
+          });
         }
-        const allowedLocations = new Set(
-          String(allowedCsv)
+      }
+      const toLocationSet = (csv) =>
+        new Set(
+          String(csv || "")
             .split(",")
             .map((location) => location.trim())
             .filter(Boolean),
         );
-        lines.forEach((line, index) => {
-          [line.location, line.autoConsumeLocation]
-            .filter(Boolean)
-            .forEach((location) => {
-              if (!allowedLocations.has(String(location))) {
-                errors.push(
-                  createError("LOCATION_INVALID", `lines[${index}].location`, "Location is not allowed for Material In", Array.from(allowedLocations), location),
-                );
-              }
-            });
+      const allowedRmLocations = toLocationSet(rmLocationCsv);
+      const allowedConsumptionLocations = toLocationSet(
+        consumptionLocationAllotments.length
+          ? consumptionLocationAllotments[0].locations
+          : "",
+      );
+      const hasConsumptionLines = lines.some(
+        (line) => String(line.autoConsume || "N").toUpperCase() === "Y",
+      );
+      const locationKeysToName = Array.from(
+        new Set([
+          ...allowedRmLocations,
+          ...allowedConsumptionLocations,
+          ...lines.flatMap((line) =>
+            [line.location, line.autoConsumeLocation]
+              .filter(Boolean)
+              .map(String),
+          ),
+        ]),
+      );
+      const namedLocations = locationKeysToName.length
+        ? await invtDB.query(
+            `SELECT location_key, loc_name
+             FROM location_main
+             WHERE location_key IN (:locationKeys)`,
+            {
+              replacements: { locationKeys: locationKeysToName },
+              type: invtDB.QueryTypes.SELECT,
+              transaction,
+            },
+          )
+        : [];
+      const locationNameByKey = new Map(
+        namedLocations.map((location) => [
+          String(location.location_key),
+          String(location.loc_name || "Unknown location").trim(),
+        ]),
+      );
+      if (!allowedRmLocations.size) {
+        errors.push({
+          code: "LOCATION_INVALID",
+          field: "lines.location",
+          message:
+            "Material In locations are not configured for this site; contact the administrator.",
         });
-        if (!allowedLocations.size) {
-          errors.push(
-            createError(
-              "LOCATION_INVALID",
-              "lines.location",
-              "Material In location allow-list has no locations configured for the site",
-              "one or more allowed locations",
-              null,
-            ),
-          );
-        }
-      } else {
-        errors.push(
-          createError("LOCATION_INVALID", "lines.location", "Material In location allow-list is not configured", "configured allow-list", null),
-        );
       }
+      if (hasConsumptionLines && !allowedConsumptionLocations.size) {
+        errors.push({
+          code: "LOCATION_INVALID",
+          field: "lines.autoConsumeLocation",
+          message:
+            "Consumption locations are not configured; contact the administrator.",
+        });
+      }
+      lines.forEach((line, index) => {
+        const rmLocation = String(line.location || "");
+        if (
+          activeRmLocations.has(rmLocation) &&
+          allowedRmLocations.size &&
+          !allowedRmLocations.has(rmLocation)
+        ) {
+          errors.push({
+            code: "LOCATION_INVALID",
+            field: `lines[${index}].location`,
+            message: `Location "${
+              locationNameByKey.get(rmLocation) || "Unknown location"
+            }" is not allowed for Material In.`,
+          });
+        }
+        const consumptionLocation = String(line.autoConsumeLocation || "");
+        if (
+          activeConsumptionLocations.has(consumptionLocation) &&
+          allowedConsumptionLocations.size &&
+          !allowedConsumptionLocations.has(consumptionLocation)
+        ) {
+          errors.push({
+            code: "LOCATION_INVALID",
+            field: `lines[${index}].autoConsumeLocation`,
+            message: `Consumption location "${
+              locationNameByKey.get(consumptionLocation) ||
+              "Unknown location"
+            }" is not allowed.`,
+          });
+        }
+      });
 
       const hasInvoiceNames = Object.prototype.hasOwnProperty.call(
         req.body,
